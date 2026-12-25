@@ -1,0 +1,46 @@
+{
+  "name": "kanon",
+  "version": "0.6.0",
+  "description": "Deterministic narrative continuity verification language (.kn) and semantic screenplay auditor",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "kanon": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "assets",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "kanon",
+    "continuity",
+    "screenwriting",
+    "narrative",
+    "dsl",
+    "compiler",
+    "static-analysis",
+    "semantic-audit",
+    "typescript"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TouchRefletz/kanon.git"
+  },
+  "homepage": "https://github.com/TouchRefletz/kanon#readme",
+  "bugs": {
+    "url": "https://github.com/TouchRefletz/kanon/issues"
+  },
+  "scripts": {
+    "build": "tsc",
+    "kanon": "node dist/cli.js"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "@types/node": "^20.17.10"
+  }
+}
