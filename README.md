@@ -6,6 +6,8 @@
   <img src="./assets/logo-dark.png" alt="Kanon Logo" width="124" />
 </picture>
 
+<p><em>"If it doesn't compile, it's not Kanon."</em></p>
+
 <h1>Kanon</h1>
 
 <p>
