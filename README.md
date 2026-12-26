@@ -21,7 +21,7 @@
     <img src="https://github.com/TouchRefletz/kanon/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
   </a>
   <img src="https://img.shields.io/badge/TypeScript-zero_runtime_deps-FAFAFA?style=flat-square&labelColor=18181B" alt="TypeScript Zero Runtime Deps" />
-  <img src="https://img.shields.io/badge/Node.js-%E2%89%A520.0-FAFAFA?style=flat-square&labelColor=18181B" alt="Node.js >= 20" />
+  <img src="https://img.shields.io/badge/Node.js-%E2%89%A518.0-FAFAFA?style=flat-square&labelColor=18181B" alt="Node.js >= 18" />
   <a href="./LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-EF4444?style=flat-square&labelColor=18181B" alt="MIT License" />
   </a>
@@ -91,7 +91,7 @@ Kanon catches both through a **two-layer verification pipeline**:
 
 ### Prerequisites
 
-- **Node.js 20+** (tested on Node 20 and Node 22)
+- **Node.js 18+** (tested on Node 18, 20, and 22)
 
 ### Install &amp; Build
 
@@ -393,7 +393,7 @@ kanon/
 │   ├── auditor_and_fidelity.test.ts # Surgical hashing, mocked Decisions API, lockfiles & Fountain round-trip
 │   └── cli_and_examples.test.ts     # End-to-end CLI & public example checks
 ├── .env.example
-├── .github/workflows/ci.yml   # GitHub Actions CI (Node 20 & 22)
+├── .github/workflows/ci.yml   # GitHub Actions CI (Node 18, 20 & 22)
 ├── LICENSE
 ├── package.json
 ├── tsconfig.json
