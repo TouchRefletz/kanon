@@ -61,7 +61,20 @@ export type DiagnosticCode =
   | "MaskedRemoteContactWarning"
   | "SelfSourceLearnError"
   | "CheckpointLoadError"
-  | "NumericOverflowError";
+  | "TransientLocationResetWarning"
+  | "NumericOverflowError"
+  | "ObserverLocationError"
+  | "ObservationOutOfRangeError"
+  | "MissingObservationEvidenceError"
+  | "SecretObservationRequiresTargetError"
+  | "CyclicAttachmentError"
+  | "AttachmentLocationError"
+  | "AttachedCharacterMoveError"
+  | "DestroyedItemError"
+  | "AlreadyDestroyedError"
+  | "EphemeralLocationOccupiedWarning"
+  | "SelfMediatedDialogueError"
+  | "InvalidSourceRangeError";
 
 export interface RelatedInfo {
   message: string;

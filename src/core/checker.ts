@@ -68,6 +68,8 @@ export interface TraitInfo {
   constDefaults: Record<string, RuntimeValue>;
   varTypes: Record<string, KanonType>;
   varDefaults: Record<string, RuntimeValue>;
+  knowledge: Record<string, EpistemicState>;
+  knowledgeSpans: Record<string, Span>;
   fieldSpans: Record<string, Span>;
   span: Span;
 }
@@ -95,6 +97,8 @@ export interface CharacterSchema {
 
 export interface ItemMeta {
   id: string;
+  name?: string;
+  keywords?: string[];
   traits: string[];
   consts: Record<string, RuntimeValue>;
   /** false = always visible; true = hidden except to root owner; string = Fact ID whose Knows reveals it */
@@ -116,6 +120,8 @@ export interface FactInfo {
   description: string;
   initialPublic: boolean;
   isCommon?: boolean;
+  knownBy?: string[];
+  knownBySpans?: Record<string, Span>;
   keywords?: string[];
   span: Span;
 }
@@ -170,6 +176,7 @@ export interface CharacterSnapshot {
   alive: boolean;
   location: string | null;
   persona: string | null;
+  attached_to?: string | null;
   goal: string;
   arc?: string;
   knowledge: Record<string, EpistemicState>;
@@ -180,6 +187,7 @@ export interface ItemSnapshot {
   owner: string | null;
   container: string | null;
   location: string | null;
+  destroyed?: boolean;
   custom: Record<string, RuntimeValue>;
 }
 
@@ -206,6 +214,7 @@ export interface CheckedProgram {
   file: string;
   symbols: Map<string, SymbolEntry>;
   locations: string[];
+  ephemeralLocations: ReadonlySet<string>;
   locationAdjacency: Record<string, string[]>;
   locationMonitors: Record<string, string[]>;
   facts: Record<string, FactInfo>;
@@ -502,6 +511,9 @@ export function check(program: Program): CheckResult {
 
   // --- Pass 2: Build schemas, validate types & static invariants ---
   const locations = locationDecls.map((l) => l.id.name);
+  const ephemeralLocations = new Set<string>(
+    locationDecls.filter((l) => l.isEphemeral).map((l) => l.id.name),
+  );
   const locationAdjacency: Record<string, string[]> = {};
   const locationMonitors: Record<string, string[]> = {};
   for (const loc of locations) {
@@ -778,6 +790,8 @@ export function check(program: Program): CheckResult {
     "container",
     "location",
     "persona",
+    "attached_to",
+    "destroyed",
     "name",
     "bio",
     "arc",
@@ -832,6 +846,62 @@ export function check(program: Program): CheckResult {
       }
     }
 
+    const traitKnowledge: Record<string, EpistemicState> = {};
+    const traitKnowledgeSpans: Record<string, Span> = {};
+    if (decl.knowledge) {
+      if (decl.target === "item") {
+        diagnostics.push({
+          code: "TypeMismatchError",
+          severity: "error",
+          message: `Trait '${decl.id.name}' is restricted to 'item' and cannot declare 'knowledge'.`,
+          span: decl.knowledgeSpan ?? decl.span,
+          hint: "Only character traits ('for character' or untargeted) can declare initial knowledge.",
+        });
+      } else {
+        for (const entry of decl.knowledge) {
+          if (hasOwn(traitKnowledgeSpans, entry.fact.name)) {
+            diagnostics.push({
+              code: "DuplicateSymbolError",
+              severity: "error",
+              message: `Duplicate fact '${entry.fact.name}' in knowledge map of trait '${decl.id.name}'.`,
+              span: entry.fact.span,
+              related: [
+                {
+                  message: `Previous entry for '${entry.fact.name}' is here.`,
+                  span: getOwn(traitKnowledgeSpans, entry.fact.name)!,
+                },
+              ],
+            });
+            continue;
+          }
+          const factSym = symbols.get(entry.fact.name);
+          if (!factSym || factSym.kind !== "Fact") {
+            diagnostics.push({
+              code: factSym ? "TypeMismatchError" : "UndefinedSymbolError",
+              severity: "error",
+              message: factSym
+                ? `Expected '${entry.fact.name}' to be a Fact, got ${factSym.kind}.`
+                : `Undefined fact '${entry.fact.name}' in trait '${decl.id.name}'.`,
+              span: entry.fact.span,
+            });
+            continue;
+          }
+          if (!isEpistemicState(entry.state.name)) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Invalid epistemic state '${entry.state.name}' in trait '${decl.id.name}'.`,
+              span: entry.state.span,
+              hint: `Valid values: ${EPISTEMIC_VALUES.join(", ")}.`,
+            });
+            continue;
+          }
+          setOwn(traitKnowledge, entry.fact.name, entry.state.name);
+          setOwn(traitKnowledgeSpans, entry.fact.name, entry.state.span);
+        }
+      }
+    }
+
     setOwn(traits, decl.id.name, {
       id: decl.id.name,
       target: decl.target,
@@ -839,6 +909,8 @@ export function check(program: Program): CheckResult {
       constDefaults,
       varTypes,
       varDefaults,
+      knowledge: traitKnowledge,
+      knowledgeSpans: traitKnowledgeSpans,
       fieldSpans,
       span: decl.span,
     });
@@ -873,6 +945,68 @@ export function check(program: Program): CheckResult {
         hint: "Common knowledge initializes every character to 'Knows', which is only valid for true facts.",
       });
     }
+    const knownBy: string[] = [];
+    const knownBySpans: Record<string, Span> = {};
+    if (decl.knownBy) {
+      if (staticTruth === false) {
+        diagnostics.push({
+          code: "EpistemicError",
+          severity: "error",
+          message: `Fact '${decl.id.name}' cannot declare 'known_by' with truth = false.`,
+          span: decl.knownBy.span,
+          hint: "'known_by' initializes characters to 'Knows', which is only valid for true facts.",
+        });
+      }
+      const seenKnownBy = new Map<string, Span>();
+      for (const ref of decl.knownBy.targets) {
+        const prevRef = seenKnownBy.get(ref.name);
+        if (prevRef) {
+          diagnostics.push({
+            code: "DuplicateSymbolError",
+            severity: "error",
+            message: `Duplicate target '${ref.name}' in 'known_by' on fact '${decl.id.name}'.`,
+            span: ref.span,
+            related: [{ message: `Previous target '${ref.name}' is here.`, span: prevRef }],
+          });
+          continue;
+        }
+        seenKnownBy.set(ref.name, ref.span);
+        const sym = symbols.get(ref.name);
+        if (!sym) {
+          diagnostics.push({
+            code: "UndefinedSymbolError",
+            severity: "error",
+            message: `Undefined character or trait '${ref.name}' in 'known_by' on fact '${decl.id.name}'.`,
+            span: ref.span,
+          });
+          continue;
+        }
+        if (sym.kind === "Trait") {
+          const tr = getOwn(traits, sym.name);
+          if (tr && tr.target === "item") {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Trait '${sym.name}' in 'known_by' on fact '${decl.id.name}' is restricted to 'item' and cannot hold knowledge.`,
+              span: ref.span,
+            });
+            continue;
+          }
+          knownBy.push(sym.name);
+          setOwn(knownBySpans, sym.name, ref.span);
+        } else if (sym.kind === "Character") {
+          knownBy.push(sym.name);
+          setOwn(knownBySpans, sym.name, ref.span);
+        } else {
+          diagnostics.push({
+            code: "TypeMismatchError",
+            severity: "error",
+            message: `'known_by' entry '${ref.name}' on fact '${decl.id.name}' must be a Character or Trait, got ${sym.kind}.`,
+            span: ref.span,
+          });
+        }
+      }
+    }
     setOwn(facts, decl.id.name, {
       id: decl.id.name,
       isEvent: decl.isEvent,
@@ -883,6 +1017,7 @@ export function check(program: Program): CheckResult {
       description: decl.description?.value ?? "",
       initialPublic,
       ...(isCommon ? { isCommon: true } : {}),
+      ...(knownBy.length > 0 ? { knownBy, knownBySpans } : {}),
       ...(keywords.length > 0 ? { keywords } : {}),
       span: decl.span,
     });
@@ -890,6 +1025,17 @@ export function check(program: Program): CheckResult {
       setOwn(initialFactTruths, decl.id.name, staticTruth);
     }
     setOwn(initialPublicFacts, decl.id.name, initialPublic);
+  }
+
+  // Validate trait.knowledge against fact staticTruth now that all facts are registered
+  for (const tr of Object.values(traits)) {
+    for (const [fId, fState] of Object.entries(tr.knowledge)) {
+      const fInfo = getOwn(facts, fId);
+      const fSpan = getOwn(tr.knowledgeSpans, fId) ?? tr.span;
+      if (fInfo && fInfo.staticTruth !== null) {
+        checkEpistemicAgainstTruth(fInfo, fState, fSpan, `Trait '${tr.id}'`);
+      }
+    }
   }
 
   // Personas (must run before Characters so character.state.persona can validate ownership)
@@ -980,8 +1126,8 @@ export function check(program: Program): CheckResult {
   }
 
   // Characters
-  const CHARACTER_BUILT_IN_STATE_FIELDS = ["alive", "location", "persona", "arc", "goal", "knowledge"];
-  const ALL_CHARACTER_BUILT_IN_FIELDS = ["name", "bio", "arc", "goal", "alive", "location", "persona", "knowledge"];
+  const CHARACTER_BUILT_IN_STATE_FIELDS = ["alive", "location", "persona", "attached_to", "arc", "goal", "knowledge"];
+  const ALL_CHARACTER_BUILT_IN_FIELDS = ["name", "bio", "arc", "goal", "alive", "location", "persona", "attached_to", "knowledge"];
 
   const mergeEntityTraits = (
     entityKind: "character" | "item",
@@ -993,6 +1139,8 @@ export function check(program: Program): CheckResult {
     constValues: Record<string, RuntimeValue>;
     varTypes: Record<string, KanonType>;
     customValues: Record<string, RuntimeValue>;
+    traitKnowledge: Record<string, EpistemicState>;
+    traitKnowledgeSpans: Record<string, Span>;
     fieldOrigin: Record<string, { traitId: string; span: Span }>;
   } => {
     const appliedTraits: string[] = [];
@@ -1001,6 +1149,9 @@ export function check(program: Program): CheckResult {
     const constValues: Record<string, RuntimeValue> = {};
     const varTypes: Record<string, KanonType> = {};
     const customValues: Record<string, RuntimeValue> = {};
+    const traitKnowledge: Record<string, EpistemicState> = {};
+    const traitKnowledgeSpans: Record<string, Span> = {};
+    const traitKnowledgeOrigin: Record<string, { traitId: string; span: Span }> = {};
     const fieldOrigin: Record<string, { traitId: string; span: Span }> = {};
 
     for (const ref of traitRefs) {
@@ -1087,11 +1238,46 @@ export function check(program: Program): CheckResult {
         setOwn(varTypes, k, t);
         setOwn(customValues, k, getOwn(tr.varDefaults, k)!);
       }
+
+      if (entityKind === "character") {
+        for (const [fId, fState] of Object.entries(tr.knowledge)) {
+          const fSpan = getOwn(tr.knowledgeSpans, fId) ?? tr.span;
+          const prevOrig = getOwn(traitKnowledgeOrigin, fId);
+          if (prevOrig && getOwn(traitKnowledge, fId) !== fState) {
+            diagnostics.push({
+              code: "TraitConflictError",
+              severity: "error",
+              message: `Initial knowledge for fact '${fId}' on character '${entityId}' conflicts between trait '${prevOrig.traitId}' ('${getOwn(traitKnowledge, fId)}') and trait '${tr.id}' ('${fState}').`,
+              span: ref.span,
+              related: [
+                { message: `Declared in trait '${prevOrig.traitId}' here.`, span: prevOrig.span },
+                { message: `Declared in trait '${tr.id}' here.`, span: fSpan },
+              ],
+              hint: `Override '${fId}' explicitly inside '${entityId}.state.knowledge'.`,
+            });
+            continue;
+          }
+          setOwn(traitKnowledgeOrigin, fId, { traitId: tr.id, span: fSpan });
+          setOwn(traitKnowledge, fId, fState);
+          setOwn(traitKnowledgeSpans, fId, fSpan);
+        }
+      }
     }
 
-    return { appliedTraits, constTypes, constValues, varTypes, customValues, fieldOrigin };
+    return {
+      appliedTraits,
+      constTypes,
+      constValues,
+      varTypes,
+      customValues,
+      traitKnowledge,
+      traitKnowledgeSpans,
+      fieldOrigin,
+    };
   };
 
+  const explicitCharLocation = new Set<string>();
+  const initialAttachedToSpans = new Map<string, Span>();
   for (const decl of characterDecls) {
     const id = decl.id.name;
     const merged = mergeEntityTraits("character", id, decl.traits);
@@ -1200,14 +1386,19 @@ export function check(program: Program): CheckResult {
     let alive = true;
     let location: string | null = null;
     let persona: string | null = null;
+    let attachedTo: string | null = null;
     let arc = decl.arc?.value ?? "";
     let goal = decl.goal?.value ?? "";
     const knowledge: Record<string, EpistemicState> = {};
+    for (const [fId, fState] of Object.entries(merged.traitKnowledge)) {
+      setOwn(knowledge, fId, fState);
+    }
 
     if (decl.state) {
       let seenAliveSpan: Span | null = null;
       let seenLocationSpan: Span | null = null;
       let seenPersonaSpan: Span | null = null;
+      let seenAttachedToSpan: Span | null = null;
       let seenArcSpan: Span | null = decl.arc?.span ?? null;
       let seenGoalSpan: Span | null = decl.goal?.span ?? null;
       for (const bf of decl.state.builtIns) {
@@ -1294,6 +1485,73 @@ export function check(program: Program): CheckResult {
             });
           } else {
             location = ev.value as string | null;
+            explicitCharLocation.add(id);
+          }
+        } else if (fieldName === "attached_to") {
+          if (seenAttachedToSpan) {
+            diagnostics.push({
+              code: "DuplicateSymbolError",
+              severity: "error",
+              message: `Duplicate field 'attached_to' on character '${id}'.`,
+              span: bf.name.span,
+              related: [{ message: "Previous 'attached_to' field is here.", span: seenAttachedToSpan }],
+            });
+            continue;
+          }
+          seenAttachedToSpan = bf.name.span;
+          if (bf.value.kind === "NullLit") {
+            attachedTo = null;
+          } else if (bf.value.kind === "IdentExpr") {
+            const hSym = symbols.get(bf.value.name);
+            if (!hSym) {
+              diagnostics.push({
+                code: "UndefinedSymbolError",
+                severity: "error",
+                message: `Undefined character or persona '${bf.value.name}' for 'attached_to'.`,
+                span: bf.value.span,
+              });
+            } else if (hSym.kind === "Persona") {
+              const pMeta = getOwn(personas, hSym.name);
+              if (pMeta) {
+                if (pMeta.character === id) {
+                  diagnostics.push({
+                    code: "CyclicAttachmentError",
+                    severity: "error",
+                    message: `Character '${id}' cannot be attached to themselves (via persona '${pMeta.id}').`,
+                    span: bf.value.span,
+                  });
+                } else {
+                  attachedTo = pMeta.character;
+                  initialAttachedToSpans.set(id, bf.value.span);
+                }
+              }
+            } else if (hSym.kind === "Character") {
+              if (hSym.name === id) {
+                diagnostics.push({
+                  code: "CyclicAttachmentError",
+                  severity: "error",
+                  message: `Character '${id}' cannot be attached to themselves.`,
+                  span: bf.value.span,
+                });
+              } else {
+                attachedTo = hSym.name;
+                initialAttachedToSpans.set(id, bf.value.span);
+              }
+            } else {
+              diagnostics.push({
+                code: "TypeMismatchError",
+                severity: "error",
+                message: `Field 'attached_to' on character '${id}' expects 'Character?', got ${hSym.kind} '${hSym.name}'.`,
+                span: bf.value.span,
+              });
+            }
+          } else {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Field 'attached_to' on character '${id}' expects 'Character?'.`,
+              span: bf.value.span,
+            });
           }
         } else if (fieldName === "persona") {
           if (seenPersonaSpan) {
@@ -1583,11 +1841,74 @@ export function check(program: Program): CheckResult {
       alive,
       location,
       persona,
+      ...(attachedTo !== null ? { attached_to: attachedTo } : {}),
       goal,
       ...(arc.length > 0 ? { arc } : {}),
       knowledge,
       custom: customValues,
     });
+    // Record derived-fact knowledge spans from inherited traits not explicitly overridden
+    for (const [fId, fSpan] of Object.entries(merged.traitKnowledgeSpans)) {
+      const fInfo = getOwn(facts, fId);
+      if (fInfo && fInfo.staticTruth === null && !hasOwn(getOwn(initialKnowledgeSpans, id), fId)) {
+        let spansForChar = getOwn(initialKnowledgeSpans, id);
+        if (!spansForChar) {
+          spansForChar = {};
+          setOwn(initialKnowledgeSpans, id, spansForChar);
+        }
+        setOwn(spansForChar, fId, fSpan);
+      }
+    }
+  }
+
+  // Validate initial attached_to cycles & propagate/validate initial host locations
+  const reportedAttachCycles = new Set<string>();
+  const resolveInitialAttachedLocation = (charId: string): string | null => {
+    const visited = new Set<string>();
+    const chain: string[] = [];
+    let cur: string | null = charId;
+    while (cur !== null) {
+      if (visited.has(cur)) {
+        const start = chain.indexOf(cur);
+        const cycle = [...chain.slice(start), cur];
+        const key = [...cycle].sort().join("->");
+        if (!reportedAttachCycles.has(key)) {
+          reportedAttachCycles.add(key);
+          diagnostics.push({
+            code: "CyclicAttachmentError",
+            severity: "error",
+            message: `Cyclic character attachment detected: ${cycle.join(" -> ")}.`,
+            span: initialAttachedToSpans.get(cur) ?? characterDecls[0]!.span,
+            hint: "Characters cannot form an attachment cycle.",
+          });
+        }
+        return null;
+      }
+      visited.add(cur);
+      chain.push(cur);
+      const ch: CharacterSnapshot | undefined = getOwn(initialCharacters, cur);
+      if (!ch) return null;
+      const hostId: string | null = ch.attached_to ?? null;
+      if (hostId === null) return ch.location;
+      cur = hostId;
+    }
+    return null;
+  };
+  for (const [charId, ch] of Object.entries(initialCharacters)) {
+    const hostId = ch.attached_to ?? null;
+    if (hostId === null) continue;
+    const hostLoc = resolveInitialAttachedLocation(charId);
+    if (!explicitCharLocation.has(charId)) {
+      ch.location = hostLoc;
+    } else if (ch.location !== hostLoc) {
+      diagnostics.push({
+        code: "AttachmentLocationError",
+        severity: "error",
+        message: `Character '${charId}' starts attached to '${hostId}' (at '${hostLoc ?? "null"}') but declares conflicting location '${ch.location ?? "null"}'.`,
+        span: initialAttachedToSpans.get(charId) ?? characterDecls[0]!.span,
+        hint: `Remove the explicit 'location' on '${charId}' to inherit '${hostId}'s location, or set both to the same location.`,
+      });
+    }
   }
 
   // Initialize common = true static true facts to 'Knows' on every character unless explicitly overridden
@@ -1596,6 +1917,30 @@ export function check(program: Program): CheckResult {
     for (const ch of Object.values(initialCharacters)) {
       if (!hasOwn(ch.knowledge, fact.id)) {
         setOwn(ch.knowledge, fact.id, "Knows");
+      }
+    }
+  }
+
+  // Initialize known_by = [Char | Trait, ...] static true facts to 'Knows' unless explicitly overridden
+  for (const fact of Object.values(facts)) {
+    if (!fact.knownBy || fact.knownBy.length === 0 || fact.isDerived || fact.staticTruth !== true) {
+      continue;
+    }
+    for (const target of fact.knownBy) {
+      const sym = symbols.get(target);
+      if (sym?.kind === "Character") {
+        const ch = getOwn(initialCharacters, sym.name);
+        if (ch && !hasOwn(ch.knowledge, fact.id)) {
+          setOwn(ch.knowledge, fact.id, "Knows");
+        }
+      } else if (sym?.kind === "Trait") {
+        const members = getOwn(traitMembers, sym.name) ?? [];
+        for (const mId of members) {
+          const ch = getOwn(initialCharacters, mId);
+          if (ch && !hasOwn(ch.knowledge, fact.id)) {
+            setOwn(ch.knowledge, fact.id, "Knows");
+          }
+        }
       }
     }
   }
@@ -1756,7 +2101,7 @@ export function check(program: Program): CheckResult {
           severity: "error",
           message: `Unknown field '${fieldName}' on item '${decl.id.name}'.`,
           span: ov.name.span,
-          hint: "Valid fields on 'item' are 'owner', 'container', 'location' (only when unowned and uncontained), 'secret', or fields from applied traits.",
+          hint: "Valid fields on 'item' are 'owner', 'container', 'location' (only when unowned and uncontained), 'secret', 'name', 'keywords', or fields from applied traits.",
         });
         continue;
       }
@@ -1810,6 +2155,10 @@ export function check(program: Program): CheckResult {
 
     setOwn(itemMeta, decl.id.name, {
       id: decl.id.name,
+      ...(decl.name ? { name: decl.name.value } : {}),
+      ...(decl.keywords && decl.keywords.values.length > 0
+        ? { keywords: decl.keywords.values }
+        : {}),
       traits: merged.appliedTraits,
       consts: constValues,
       secret,
@@ -2019,6 +2368,7 @@ export function check(program: Program): CheckResult {
         if (prop === "alive") return TYPE_BOOL;
         if (prop === "location") return optionalType(TYPE_LOCATION);
         if (prop === "persona") return optionalType(TYPE_PERSONA);
+        if (prop === "attached_to") return optionalType(TYPE_CHARACTER);
         if (prop === "knowledge") return TYPE_KNOWLEDGE_MAP;
         if (prop === "name" || prop === "bio" || prop === "arc" || prop === "goal") return TYPE_STRING;
         if (isConcreteGlobal) {
@@ -2033,6 +2383,7 @@ export function check(program: Program): CheckResult {
               "alive",
               "location",
               "persona",
+              "attached_to",
               "arc",
               "goal",
               "knowledge",
@@ -2069,6 +2420,8 @@ export function check(program: Program): CheckResult {
         if (prop === "owner") return optionalType(TYPE_CHARACTER);
         if (prop === "container") return optionalType(TYPE_ITEM);
         if (prop === "location") return optionalType(TYPE_LOCATION);
+        if (prop === "destroyed") return TYPE_BOOL;
+        if (prop === "name") return TYPE_STRING;
         if (isConcreteGlobal) {
           const sym = symbols.get(objExpr.name);
           if (sym?.kind === "Item") {
@@ -2081,6 +2434,8 @@ export function check(program: Program): CheckResult {
               "owner",
               "container",
               "location",
+              "destroyed",
+              "name",
               ...Object.keys(schema?.constTypes ?? {}),
               ...Object.keys(schema?.varTypes ?? {}),
             ];
@@ -2146,12 +2501,15 @@ export function check(program: Program): CheckResult {
         if (prop === "alive") return TYPE_BOOL;
         if (prop === "location") return optionalType(TYPE_LOCATION);
         if (prop === "persona") return optionalType(TYPE_PERSONA);
+        if (prop === "attached_to") return optionalType(TYPE_CHARACTER);
         if (prop === "knowledge") return TYPE_KNOWLEDGE_MAP;
         if (prop === "name" || prop === "bio" || prop === "arc" || prop === "goal") return TYPE_STRING;
       } else if (objType.target === "item") {
         if (prop === "owner") return optionalType(TYPE_CHARACTER);
         if (prop === "container") return optionalType(TYPE_ITEM);
         if (prop === "location") return optionalType(TYPE_LOCATION);
+        if (prop === "destroyed") return TYPE_BOOL;
+        if (prop === "name") return TYPE_STRING;
       } else if (objType.target === "any") {
         if (prop === "location") return optionalType(TYPE_LOCATION);
       }
@@ -2425,17 +2783,7 @@ export function check(program: Program): CheckResult {
             severity: "error",
             message: "'prev.*' is not allowed inside a derived 'fact' truth expression.",
             span: expr.span,
-            hint: "Facts describe truth at a single instant; use a 'law' with 'scope = scene' for transitions.",
-          });
-          return null;
-        }
-        if (prevContext === "step") {
-          diagnostics.push({
-            code: "PrevInStepLawError",
-            severity: "error",
-            message: "'prev.*' is not allowed inside a 'scope = step' rule.",
-            span: expr.span,
-            hint: "'scope = step' checks pure state invariants after every statement; use 'scope = scene' for transitions with 'prev.*'.",
+            hint: "Facts describe truth at a single instant; use a 'law' with 'on scene' or 'on step' for transitions.",
           });
           return null;
         }
@@ -2473,7 +2821,7 @@ export function check(program: Program): CheckResult {
           diagnostics.push({
             code: "TypeMismatchError",
             severity: "error",
-            message: `'prev.${expr.target.name}' must access a field (e.g. 'prev.world.x' or 'prev.Gabriel.alive').`,
+            message: `'prev.${expr.target.name}' must access a field (e.g. 'prev.world.x' or 'prev.Alice.alive').`,
             span: expr.span,
           });
           return null;
@@ -3367,8 +3715,32 @@ export function check(program: Program): CheckResult {
     setOwn(lawsById, info.id, info);
   }
 
+  // Precompute secret facts bound to personas or items (for observe protection)
+  const secretFactsRequiringTarget = new Map<string, string>();
+  for (const p of Object.values(personas)) {
+    secretFactsRequiringTarget.set(p.secret, `persona '${p.id}'`);
+  }
+  for (const it of Object.values(itemMeta)) {
+    if (typeof it.secret === "string") {
+      secretFactsRequiringTarget.set(it.secret, `item '${it.id}'`);
+    }
+  }
+
   // Scenes
   for (const scene of sceneDecls) {
+    if (
+      scene.sourceAnchor &&
+      (scene.sourceAnchor.startLine < 1 ||
+        scene.sourceAnchor.endLine < scene.sourceAnchor.startLine)
+    ) {
+      diagnostics.push({
+        code: "InvalidSourceRangeError",
+        severity: "error",
+        message: `Invalid '@source' line range L${scene.sourceAnchor.startLine}-L${scene.sourceAnchor.endLine} on scene "${scene.name}".`,
+        span: scene.sourceAnchor.span,
+        hint: "Start line must be >= 1 and end line must be >= start line.",
+      });
+    }
     if (scene.timeline === "main") {
       if (scene.fromInitial) {
         diagnostics.push({
@@ -3561,6 +3933,25 @@ export function check(program: Program): CheckResult {
               });
               break;
             }
+            if (fieldName === "destroyed") {
+              diagnostics.push({
+                code: "InvalidSetTargetError",
+                severity: "error",
+                message: `Cannot use 'set' to modify '${objName}.destroyed'.`,
+                span: stmt.target.span,
+                hint: `Use \`destroy ${objName}\` instead.`,
+              });
+              break;
+            }
+            if (fieldName === "name") {
+              diagnostics.push({
+                code: "ImmutableFieldError",
+                severity: "error",
+                message: `Field 'name' on item '${objName}' is immutable.`,
+                span: stmt.target.span,
+              });
+              break;
+            }
             if (hasOwn(schema?.constTypes, fieldName)) {
               diagnostics.push({
                 code: "ImmutableFieldError",
@@ -3620,6 +4011,16 @@ export function check(program: Program): CheckResult {
                 message: `Cannot use 'set' to modify '${objName}.persona'.`,
                 span: stmt.target.span,
                 hint: `Use \`assume ${objName} as <Persona>\` or \`unmask ${objName}\` instead.`,
+              });
+              break;
+            }
+            if (fieldName === "attached_to") {
+              diagnostics.push({
+                code: "InvalidSetTargetError",
+                severity: "error",
+                message: `Cannot use 'set' to modify '${objName}.attached_to'.`,
+                span: stmt.target.span,
+                hint: `Use \`attach ${objName} to <Host>\` or \`detach ${objName}\` instead.`,
               });
               break;
             }
@@ -3905,11 +4306,23 @@ export function check(program: Program): CheckResult {
             }
             if (sym.kind === "Item") {
               const schema = getOwn(itemSchemas, sym.name);
-              if (fieldName === "owner" || fieldName === "container" || fieldName === "location") {
+              if (
+                fieldName === "owner" ||
+                fieldName === "container" ||
+                fieldName === "location" ||
+                fieldName === "destroyed"
+              ) {
                 diagnostics.push({
                   code: "InvalidSetTargetError",
                   severity: "error",
                   message: `Cannot use 'set' to modify '${objName}.${fieldName}'.`,
+                  span: stmt.field.span,
+                });
+              } else if (fieldName === "name") {
+                diagnostics.push({
+                  code: "ImmutableFieldError",
+                  severity: "error",
+                  message: `Field 'name' on item '${objName}' is immutable.`,
                   span: stmt.field.span,
                 });
               } else if (hasOwn(schema?.constTypes, fieldName)) {
@@ -3948,7 +4361,11 @@ export function check(program: Program): CheckResult {
                   message: `Field '${fieldName}' on character '${objName}' is immutable.`,
                   span: stmt.field.span,
                 });
-              } else if (fieldName === "persona" || fieldName === "knowledge") {
+              } else if (
+                fieldName === "persona" ||
+                fieldName === "knowledge" ||
+                fieldName === "attached_to"
+              ) {
                 diagnostics.push({
                   code: "InvalidSetTargetError",
                   severity: "error",
@@ -4500,8 +4917,278 @@ export function check(program: Program): CheckResult {
           }
           break;
         }
+        case "ObserveStmt": {
+          const obsSym = symbols.get(stmt.observer.name);
+          if (!obsSym) {
+            diagnostics.push({
+              code: "UndefinedSymbolError",
+              severity: "error",
+              message: `Undefined observer '${stmt.observer.name}' in 'observe'.`,
+              span: stmt.observer.span,
+            });
+          } else if (obsSym.kind !== "Character" && obsSym.kind !== "Persona") {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `'observe' expects a Character or Persona, got ${obsSym.kind} '${obsSym.name}'.`,
+              span: stmt.observer.span,
+            });
+          }
+          const factSym = symbols.get(stmt.fact.name);
+          if (!factSym) {
+            diagnostics.push({
+              code: "UndefinedSymbolError",
+              severity: "error",
+              message: `Undefined fact '${stmt.fact.name}' in 'observe'.`,
+              span: stmt.fact.span,
+            });
+          } else if (factSym.kind !== "Fact") {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `'observe' expects a Fact, got ${factSym.kind} '${factSym.name}'.`,
+              span: stmt.fact.span,
+            });
+          }
+          const factInfo = factSym?.kind === "Fact" ? getOwn(facts, factSym.name) : undefined;
+          const epStateName = stmt.state ? stmt.state.name : "Knows";
+          const epStateSpan = stmt.state ? stmt.state.span : stmt.fact.span;
+          if (!isEpistemicState(epStateName)) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Invalid epistemic state '${epStateName}' in 'observe'.`,
+              span: epStateSpan,
+              hint: `Valid values: ${EPISTEMIC_VALUES.join(", ")}.`,
+            });
+          } else if (factInfo && factInfo.staticTruth !== null) {
+            checkEpistemicAgainstTruth(
+              factInfo,
+              epStateName,
+              epStateSpan,
+              `Character '${stmt.observer.name}'`,
+            );
+          }
+          if (stmt.target) {
+            const tSym = symbols.get(stmt.target.name);
+            if (!tSym) {
+              diagnostics.push({
+                code: "UndefinedSymbolError",
+                severity: "error",
+                message: `Undefined target '${stmt.target.name}' in 'observe ... of'.`,
+                span: stmt.target.span,
+              });
+            } else if (
+              tSym.kind !== "Character" &&
+              tSym.kind !== "Persona" &&
+              tSym.kind !== "Item" &&
+              tSym.kind !== "Location"
+            ) {
+              diagnostics.push({
+                code: "TypeMismatchError",
+                severity: "error",
+                message: `'observe ... of' target must be a Character, Persona, Item, or Location, got ${tSym.kind} '${tSym.name}'.`,
+                span: stmt.target.span,
+              });
+            }
+          } else {
+            if (factSym?.kind === "Fact" && secretFactsRequiringTarget.has(factSym.name)) {
+              const ownerLabel = secretFactsRequiringTarget.get(factSym.name)!;
+              diagnostics.push({
+                code: "SecretObservationRequiresTargetError",
+                severity: "error",
+                message: `Cannot 'observe' secret fact '${factSym.name}' (bound to ${ownerLabel}) without 'of <Target>'.`,
+                span: stmt.span,
+                hint: `Specify 'of <Target>' so spatial line-of-sight can be verified, or use 'learn ... override because "..."'.`,
+              });
+            }
+            if (!stmt.via) {
+              diagnostics.push({
+                code: "MissingObservationEvidenceError",
+                severity: "error",
+                message: `'observe ${stmt.observer.name} ${stmt.fact.name}' without 'of <Target>' requires 'via "<evidence>"'.`,
+                span: stmt.span,
+                hint: `Specify 'of <Target>' for spatial verification or 'via "<evidence>"' to document what was directly observed.`,
+              });
+            }
+          }
+          if (stmt.via && stmt.via.value.trim().length === 0) {
+            diagnostics.push({
+              code: "EmptyChannelError",
+              severity: "error",
+              message: `Observation evidence in 'observe ... via' cannot be empty.`,
+              span: stmt.via.span,
+              hint: 'Provide a non-empty evidence description, e.g. `via "saw broken lock"`.',
+            });
+          }
+          break;
+        }
+        case "AttachStmt": {
+          if (stmt.entities.length === 0) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: "'attach' entity list cannot be empty.",
+              span: stmt.span,
+            });
+          }
+          const hostSym = symbols.get(stmt.host.name);
+          let resolvedHostCharId: string | null = null;
+          if (!hostSym) {
+            diagnostics.push({
+              code: "UndefinedSymbolError",
+              severity: "error",
+              message: `Undefined host '${stmt.host.name}' in 'attach'.`,
+              span: stmt.host.span,
+            });
+          } else if (hostSym.kind === "Character") {
+            resolvedHostCharId = hostSym.name;
+          } else if (hostSym.kind === "Persona") {
+            resolvedHostCharId = getOwn(personas, hostSym.name)?.character ?? null;
+          } else {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `'attach' host must be a Character or Persona, got ${hostSym.kind} '${hostSym.name}'.`,
+              span: stmt.host.span,
+            });
+          }
+          const seenAttach = new Map<string, Span>();
+          for (const ent of stmt.entities) {
+            const sym = symbols.get(ent.name);
+            if (!sym) {
+              diagnostics.push({
+                code: "UndefinedSymbolError",
+                severity: "error",
+                message: `Undefined entity '${ent.name}' in 'attach'.`,
+                span: ent.span,
+              });
+              continue;
+            }
+            if (sym.kind !== "Character" && sym.kind !== "Persona") {
+              diagnostics.push({
+                code: "TypeMismatchError",
+                severity: "error",
+                message: `'attach' expects a Character or Persona, got ${sym.kind} '${sym.name}'.`,
+                span: ent.span,
+                ...(sym.kind === "Item"
+                  ? { hint: `Use \`transfer ${sym.name} to <Character>\` instead.` }
+                  : {}),
+              });
+              continue;
+            }
+            const resolvedEntCharId =
+              sym.kind === "Persona" ? (getOwn(personas, sym.name)?.character ?? sym.name) : sym.name;
+            const prevSpan = seenAttach.get(resolvedEntCharId);
+            if (prevSpan) {
+              diagnostics.push({
+                code: "DuplicateSymbolError",
+                severity: "error",
+                message: `Duplicate entity '${ent.name}' (resolves to '${resolvedEntCharId}') in 'attach'.`,
+                span: ent.span,
+                related: [{ message: `Previous entry for '${resolvedEntCharId}' is here.`, span: prevSpan }],
+              });
+              continue;
+            }
+            seenAttach.set(resolvedEntCharId, ent.span);
+            if (resolvedHostCharId && resolvedEntCharId === resolvedHostCharId) {
+              diagnostics.push({
+                code: "CyclicAttachmentError",
+                severity: "error",
+                message: `Character '${resolvedEntCharId}' cannot be attached to themselves.`,
+                span: stmt.span,
+              });
+            }
+          }
+          break;
+        }
+        case "DetachStmt": {
+          if (stmt.entities.length === 0) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: "'detach' entity list cannot be empty.",
+              span: stmt.span,
+            });
+          }
+          const seenDetach = new Map<string, Span>();
+          for (const ent of stmt.entities) {
+            const sym = symbols.get(ent.name);
+            if (!sym) {
+              diagnostics.push({
+                code: "UndefinedSymbolError",
+                severity: "error",
+                message: `Undefined entity '${ent.name}' in 'detach'.`,
+                span: ent.span,
+              });
+              continue;
+            }
+            if (sym.kind !== "Character" && sym.kind !== "Persona") {
+              diagnostics.push({
+                code: "TypeMismatchError",
+                severity: "error",
+                message: `'detach' expects a Character or Persona, got ${sym.kind} '${sym.name}'.`,
+                span: ent.span,
+              });
+              continue;
+            }
+            const resolvedEntCharId =
+              sym.kind === "Persona" ? (getOwn(personas, sym.name)?.character ?? sym.name) : sym.name;
+            const prevSpan = seenDetach.get(resolvedEntCharId);
+            if (prevSpan) {
+              diagnostics.push({
+                code: "DuplicateSymbolError",
+                severity: "error",
+                message: `Duplicate entity '${ent.name}' (resolves to '${resolvedEntCharId}') in 'detach'.`,
+                span: ent.span,
+                related: [{ message: `Previous entry for '${resolvedEntCharId}' is here.`, span: prevSpan }],
+              });
+              continue;
+            }
+            seenDetach.set(resolvedEntCharId, ent.span);
+          }
+          break;
+        }
+        case "DestroyStmt": {
+          const itemSym = symbols.get(stmt.item.name);
+          if (!itemSym) {
+            diagnostics.push({
+              code: "UndefinedSymbolError",
+              severity: "error",
+              message: `Undefined item '${stmt.item.name}' in 'destroy'.`,
+              span: stmt.item.span,
+            });
+          } else if (itemSym.kind !== "Item") {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `'destroy' expects an Item, got ${itemSym.kind} '${itemSym.name}'.`,
+              span: stmt.item.span,
+            });
+          }
+          if (stmt.actor) {
+            const actorSym = symbols.get(stmt.actor.name);
+            if (!actorSym) {
+              diagnostics.push({
+                code: "UndefinedSymbolError",
+                severity: "error",
+                message: `Undefined actor '${stmt.actor.name}' in 'destroy ... by'.`,
+                span: stmt.actor.span,
+              });
+            } else if (actorSym.kind !== "Character" && actorSym.kind !== "Persona") {
+              diagnostics.push({
+                code: "TypeMismatchError",
+                severity: "error",
+                message: `'destroy ... by' actor must be a Character or Persona, got ${actorSym.kind} '${actorSym.name}'.`,
+                span: stmt.actor.span,
+              });
+            }
+          }
+          break;
+        }
         case "DialogueStmt": {
           const charSym = symbols.get(stmt.character.name);
+          let resolvedSpeakerCharId: string | null = null;
           if (!charSym) {
             diagnostics.push({
               code: "UndefinedSymbolError",
@@ -4509,13 +5196,66 @@ export function check(program: Program): CheckResult {
               message: `Undefined character or persona '${stmt.character.name}'.`,
               span: stmt.character.span,
             });
-          } else if (charSym.kind !== "Character" && charSym.kind !== "Persona") {
+          } else if (charSym.kind === "Character") {
+            resolvedSpeakerCharId = charSym.name;
+          } else if (charSym.kind === "Persona") {
+            resolvedSpeakerCharId = getOwn(personas, charSym.name)?.character ?? null;
+          } else {
             diagnostics.push({
               code: "TypeMismatchError",
               severity: "error",
               message: `'dialogue' speaker must be a Character or Persona, got ${charSym.kind} '${charSym.name}'.`,
               span: stmt.character.span,
             });
+          }
+          if (stmt.through) {
+            if (stmt.through.kind === "channel") {
+              if (stmt.through.value.trim().length === 0) {
+                diagnostics.push({
+                  code: "EmptyChannelError",
+                  severity: "error",
+                  message: `Dialogue medium in 'dialogue ... through' cannot be empty.`,
+                  span: stmt.through.span,
+                  hint: 'Provide a non-empty channel description, e.g. `through "speakerphone"`.',
+                });
+              }
+            } else {
+              const vesselSym = symbols.get(stmt.through.target.name);
+              if (!vesselSym) {
+                diagnostics.push({
+                  code: "UndefinedSymbolError",
+                  severity: "error",
+                  message: `Undefined vessel or medium '${stmt.through.target.name}' in 'dialogue ... through'.`,
+                  span: stmt.through.span,
+                });
+              } else if (
+                vesselSym.kind !== "Character" &&
+                vesselSym.kind !== "Persona" &&
+                vesselSym.kind !== "Item"
+              ) {
+                diagnostics.push({
+                  code: "TypeMismatchError",
+                  severity: "error",
+                  message: `'dialogue ... through' target must be a Character, Persona, Item, or String, got ${vesselSym.kind} '${vesselSym.name}'.`,
+                  span: stmt.through.span,
+                });
+              } else if (resolvedSpeakerCharId !== null) {
+                const resolvedVesselCharId =
+                  vesselSym.kind === "Character"
+                    ? vesselSym.name
+                    : vesselSym.kind === "Persona"
+                      ? (getOwn(personas, vesselSym.name)?.character ?? null)
+                      : null;
+                if (resolvedVesselCharId === resolvedSpeakerCharId) {
+                  diagnostics.push({
+                    code: "SelfMediatedDialogueError",
+                    severity: "error",
+                    message: `Speaker '${stmt.character.name}' cannot speak through themselves ('${stmt.through.target.name}').`,
+                    span: stmt.through.span,
+                  });
+                }
+              }
+            }
           }
           if (stmt.text.trim().length === 0) {
             diagnostics.push({
@@ -4545,6 +5285,7 @@ export function check(program: Program): CheckResult {
       file: program.file,
       symbols,
       locations,
+      ephemeralLocations,
       locationAdjacency,
       locationMonitors,
       facts,

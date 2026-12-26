@@ -42,6 +42,7 @@ export interface KanonStateCheckpoint {
   vacuityFired: string[];
   openSeriesObligations: SerializedSeriesObligation[];
   activeCheckpoints: Record<string, SerializedCheckpointMark>;
+  ephemeralLocations?: string[];
 }
 
 export class StateCheckpointError extends Error {
@@ -127,6 +128,7 @@ function parseSnapshot(raw: unknown, label: string): Snapshot {
     const alive = getOwn(cRaw, "alive");
     const location = getOwn(cRaw, "location");
     const persona = getOwn(cRaw, "persona");
+    const attachedTo = getOwn(cRaw, "attached_to");
     const goal = getOwn(cRaw, "goal");
     const arc = getOwn(cRaw, "arc");
     const knowledgeRaw = getOwn(cRaw, "knowledge");
@@ -145,6 +147,11 @@ function parseSnapshot(raw: unknown, label: string): Snapshot {
     if (persona !== null && typeof persona !== "string") {
       throw new StateCheckpointError(
         `Invalid checkpoint '${label}.characters.${id}.persona': expected string or null.`,
+      );
+    }
+    if (attachedTo !== undefined && attachedTo !== null && typeof attachedTo !== "string") {
+      throw new StateCheckpointError(
+        `Invalid checkpoint '${label}.characters.${id}.attached_to': expected string or null.`,
       );
     }
     if (!isPlainObject(knowledgeRaw)) {
@@ -176,6 +183,7 @@ function parseSnapshot(raw: unknown, label: string): Snapshot {
       alive,
       location,
       persona,
+      ...(typeof attachedTo === "string" ? { attached_to: attachedTo } : {}),
       goal: goal ?? "",
       ...(typeof arc === "string" && arc.length > 0 ? { arc } : {}),
       knowledge,
@@ -197,6 +205,7 @@ function parseSnapshot(raw: unknown, label: string): Snapshot {
     const owner = getOwn(iRaw, "owner");
     const container = getOwn(iRaw, "container");
     const location = getOwn(iRaw, "location");
+    const destroyed = getOwn(iRaw, "destroyed");
     if (owner !== null && typeof owner !== "string") {
       throw new StateCheckpointError(
         `Invalid checkpoint '${label}.items.${id}.owner': expected string or null.`,
@@ -212,8 +221,19 @@ function parseSnapshot(raw: unknown, label: string): Snapshot {
         `Invalid checkpoint '${label}.items.${id}.location': expected string or null.`,
       );
     }
+    if (destroyed !== undefined && typeof destroyed !== "boolean") {
+      throw new StateCheckpointError(
+        `Invalid checkpoint '${label}.items.${id}.destroyed': expected boolean.`,
+      );
+    }
     const custom = parseRuntimeRecord(getOwn(iRaw, "custom"), `${label}.items.${id}.custom`);
-    setOwn(items, id, { owner, container, location, custom });
+    setOwn(items, id, {
+      owner,
+      container,
+      location,
+      ...(destroyed === true ? { destroyed: true } : {}),
+      custom,
+    });
   }
 
   return { sceneName, world, characters, items, factTruths, publicFacts };
@@ -407,6 +427,17 @@ export function parseStateCheckpoint(raw: string): KanonStateCheckpoint {
     });
   }
 
+  const rawEph = getOwn(parsed, "ephemeralLocations");
+  let ephemeralLocations: string[] | undefined;
+  if (rawEph !== undefined) {
+    if (!Array.isArray(rawEph) || !rawEph.every((x): x is string => typeof x === "string")) {
+      throw new StateCheckpointError(
+        "Invalid state checkpoint: 'ephemeralLocations' must be an array of strings.",
+      );
+    }
+    ephemeralLocations = [...rawEph];
+  }
+
   return {
     schemaVersion: STATE_CHECKPOINT_SCHEMA_VERSION,
     sourceFile,
@@ -420,6 +451,7 @@ export function parseStateCheckpoint(raw: string): KanonStateCheckpoint {
     vacuityFired,
     openSeriesObligations,
     activeCheckpoints,
+    ...(ephemeralLocations && ephemeralLocations.length > 0 ? { ephemeralLocations } : {}),
   };
 }
 
@@ -477,7 +509,12 @@ export function formatStateMarkdown(
   };
   const itemsByOwner = new Map<string, string[]>();
   const looseItems: string[] = [];
+  const destroyedItems: string[] = [];
   for (const [itemId, it] of Object.entries(cp.snapshot.items)) {
+    if (it.destroyed) {
+      if (!charFilter && !locFilter) destroyedItems.push(itemId);
+      continue;
+    }
     const rootOwner = resolveRootOwner(itemId);
     if (rootOwner !== null) {
       const list = itemsByOwner.get(rootOwner) ?? [];
@@ -501,9 +538,10 @@ export function formatStateMarkdown(
     const meta = getOwn(checked.characterMeta, id);
     const displayName = meta?.name && meta.name !== id ? ` (${sanitizeMd(meta.name)})` : "";
     const maskTag = ch.persona ? ` | persona: \`${ch.persona}\`` : "";
+    const attachedTag = ch.attached_to ? ` | attached_to: \`${ch.attached_to}\`` : "";
     const locTag = ch.location ?? "null";
     lines.push(`### ${id}${displayName}`);
-    lines.push(`- **Location:** \`${locTag}\`${maskTag}`);
+    lines.push(`- **Location:** \`${locTag}\`${maskTag}${attachedTag}`);
     if (!compact && meta?.bio) lines.push(`- **Bio:** ${sanitizeMd(meta.bio)}`);
     if (ch.arc && ch.arc.length > 0) lines.push(`- **Arc:** ${sanitizeMd(ch.arc)}`);
     if (ch.goal && ch.goal.length > 0) lines.push(`- **Goal:** ${sanitizeMd(ch.goal)}`);
@@ -556,6 +594,14 @@ export function formatStateMarkdown(
           ? ` | ${customEntries.map(([k, v]) => `\`${k}=${JSON.stringify(v)}\``).join(", ")}`
           : "";
       lines.push(`- \`${itemId}\` (${where})${customStr}`);
+    }
+    lines.push(``);
+  }
+
+  if (!compact && destroyedItems.length > 0) {
+    lines.push(`## Items (Destroyed)`);
+    for (const itemId of destroyedItems.sort()) {
+      lines.push(`- \`${itemId}\` (destroyed)`);
     }
     lines.push(``);
   }

@@ -58,6 +58,10 @@ export type TokenKind =
   | "KwCheckpoint"
   | "KwRewind"
   | "KwMove"
+  | "KwObserve"
+  | "KwAttach"
+  | "KwDetach"
+  | "KwDestroy"
   // Punctuation & delimiters
   | "LBrace"
   | "RBrace"
@@ -70,6 +74,7 @@ export type TokenKind =
   | "Dot"
   | "Question"
   | "QuestionDot"
+  | "At"
   // Operators
   | "Eq"
   | "EqEq"
@@ -146,6 +151,10 @@ const KEYWORDS = new Map<string, TokenKind>([
   ["checkpoint", "KwCheckpoint"],
   ["rewind", "KwRewind"],
   ["move", "KwMove"],
+  ["observe", "KwObserve"],
+  ["attach", "KwAttach"],
+  ["detach", "KwDetach"],
+  ["destroy", "KwDestroy"],
 ]);
 
 const SINGLE_CHAR_TOKENS = new Map<string, TokenKind>([
@@ -159,6 +168,7 @@ const SINGLE_CHAR_TOKENS = new Map<string, TokenKind>([
   [",", "Comma"],
   [".", "Dot"],
   ["?", "Question"],
+  ["@", "At"],
   ["=", "Eq"],
   ["!", "Bang"],
   ["<", "Lt"],

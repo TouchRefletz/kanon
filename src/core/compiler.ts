@@ -21,6 +21,7 @@ import {
 export interface CompileOptions {
   resolver?: ModuleResolver;
   finale?: boolean;
+  strict?: boolean;
   initialState?: KanonStateCheckpoint;
   auditScope?: "auto" | "scoped" | "full";
   maxAuditFacts?: number;
@@ -117,6 +118,7 @@ export function compileKanon(
 
     const execOptions: ExecuteOptions = {
       ...(options?.finale !== undefined ? { finale: options.finale } : {}),
+      ...(options?.strict !== undefined ? { strict: options.strict } : {}),
       ...(options?.initialState !== undefined ? { initialState: options.initialState } : {}),
       ...(options?.auditScope !== undefined ? { auditScope: options.auditScope } : {}),
       ...(options?.maxAuditFacts !== undefined ? { maxAuditFacts: options.maxAuditFacts } : {}),
@@ -327,6 +329,23 @@ export function compileKanon(
   const loadedBibleSources = new Map<string, string>();
   const mergedDecls: Declaration[] = [];
   const mergedScenes: SceneDecl[] = [];
+  const ephemeralDeclIndexByName = new Map<string, number>();
+  const pushMergedDecl = (d: Declaration): void => {
+    if (d.kind === "LocationDecl" && d.isEphemeral) {
+      const prevIdx = ephemeralDeclIndexByName.get(d.id.name);
+      if (prevIdx !== undefined) {
+        const prev = mergedDecls[prevIdx]!;
+        if (prev.kind === "LocationDecl" && prev.isEphemeral && prev.span.file !== d.span.file) {
+          // Deduplicate ephemeral locations declared with the same name across different episodes
+          mergedDecls[prevIdx] = d;
+          return;
+        }
+      } else {
+        ephemeralDeclIndexByName.set(d.id.name, mergedDecls.length);
+      }
+    }
+    mergedDecls.push(d);
+  };
   const lawActiveFromScene = new Map<string, number>();
   const entityActiveFromScene: EntityActiveFromScene = {
     characters: {},
@@ -419,7 +438,7 @@ export function compileKanon(
         continue;
       }
       recordEntityActive(d, epStartSceneIdx);
-      mergedDecls.push(d);
+      pushMergedDecl(d);
     }
   };
 
@@ -446,7 +465,7 @@ export function compileKanon(
         continue;
       }
       recordEntityActive(d, epStartSceneIdx);
-      mergedDecls.push(d);
+      pushMergedDecl(d);
     }
   }
 
@@ -499,6 +518,7 @@ export function compileKanon(
     targetStartSceneIndex,
     lawActiveFromScene,
     ...(options?.finale !== undefined ? { finale: options.finale } : {}),
+    ...(options?.strict !== undefined ? { strict: options.strict } : {}),
     ...(loadedCheckpoint !== undefined ? { initialState: loadedCheckpoint } : {}),
     ...(options?.auditScope !== undefined ? { auditScope: options.auditScope } : {}),
     ...(options?.maxAuditFacts !== undefined ? { maxAuditFacts: options.maxAuditFacts } : {}),
@@ -539,6 +559,9 @@ export * from "./lockfile.js";
 export * from "./auditRunner.js";
 export * from "./moduleResolver.js";
 export * from "./stateCheckpoint.js";
+export * from "./sourceParser.js";
+export * from "./verifySource.js";
+export * from "./fountainExport.js";
 export type { ExecuteOptions } from "./engine.js";
 export { BUILTIN_LAWS, isBuiltInLaw } from "./checker.js";
 export type {

@@ -16,7 +16,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.6.0-EF4444?style=flat-square&labelColor=18181B" alt="Version v0.6.0" />
+  <img src="https://img.shields.io/badge/version-v0.7.0-EF4444?style=flat-square&labelColor=18181B" alt="Version v0.7.0" />
   <a href="https://github.com/TouchRefletz/kanon/actions/workflows/ci.yml">
     <img src="https://github.com/TouchRefletz/kanon/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
   </a>
@@ -30,9 +30,9 @@
 <p>
   <a href="#-why-kanon">Why Kanon</a> &nbsp;·&nbsp;
   <a href="#-quick-start">Quick Start</a> &nbsp;·&nbsp;
-  <a href="#-the-kn-language">Language Reference</a> &nbsp;·&nbsp;
+  <a href="./docs/LANGUAGE.md">Language Guide</a> &nbsp;·&nbsp;
+  <a href="./docs/WORKFLOW.md">Workflows</a> &nbsp;·&nbsp;
   <a href="#-cli-reference">CLI</a> &nbsp;·&nbsp;
-  <a href="#-semantic-auditing--lockfiles">Semantic Audit</a> &nbsp;·&nbsp;
   <a href="#-architecture">Architecture</a>
 </p>
 
@@ -73,6 +73,18 @@ Kanon catches both through a **two-layer verification pipeline**:
 | **Escape hatch** | Explicit `override [permanent] ... because "..."` | Hash-bound human dismissal via `kanon dismiss` |
 | **Persistence** | `kanon.state.v1` JSON checkpoints & Markdown dossiers | Atomic per-episode lockfiles (`<stem>.kanon.lock`) |
 
+### How It Works in 4 Steps
+
+1. **Model the world** — Declare locations, facts, traits, characters, personas, items, world variables, and `law` / `axiom` rules in `.kn` (optionally split into a shared `bible/`).
+2. **Write or translate scenes** — Chain `move`, `transfer`, `observe`, `learn`, `unmask`, `override`, `action`, and `dialogue` statements, optionally tagged with `@source L<start>-L<end>`.
+3. **Compile deterministically** — `kanon check` executes every scene offline, catching impossible actions, telepathic knowledge, dead speakers, and broken invariants instantly.
+4. **Verify & audit** — `kanon verify-source` checks scene-by-scene fidelity against `.md`/`.fountain` sources, `kanon audit` checks soft narrative drift via Gemini, and `kanon export` produces clean `.fountain` screenplays.
+
+| Documentation | What's inside |
+| :--- | :--- |
+| **[Language Guide (`docs/LANGUAGE.md`)](./docs/LANGUAGE.md)** | Types, operators, declarations, epistemic states, all scene commands, and escape hatches |
+| **[Workflows & CLI Guide (`docs/WORKFLOW.md`)](./docs/WORKFLOW.md)** | Single scripts, multi-episode checkpoints, `verify-source`, Fountain round-trips, and auditing with lockfiles |
+
 ---
 
 ## ◆ Quick Start
@@ -102,6 +114,12 @@ node dist/cli.js check episodes/ --finale
 
 # Export compiled canon state as a Markdown writer dossier
 node dist/cli.js state episodes/ep02.kn --format md
+
+# Export compiled scenes deterministically to Fountain screenplay format (0 tokens)
+node dist/cli.js export episodes/ep02.kn --format fountain --out ep02.fountain
+
+# Verify scene-by-scene fidelity against a .md or .fountain source
+node dist/cli.js verify-source episodes/ep02.kn --source sources/ep02.md --deterministic-only
 
 # Inspect the semantic audit payload offline (no API key required)
 node dist/cli.js audit episode01.kn --dry-run
@@ -191,15 +209,15 @@ scene "Midnight_Handoff" {
 | :--- | :--- | :--- |
 | `import` | Pull in shared bible modules (`.kn`) | Cycle-safe, OS-normalized path resolution |
 | `continues` | Inherit canon state across episodes | Accepts another `.kn` file or a `.kanon-state.json` checkpoint |
-| `location` | Spatial graph nodes | `adjacent = [...]`, `monitors = [...]` |
-| `fact` / `event fact` | World truths & observable events | `truth`, `public`, `common`, `keywords`, derived truth expressions |
+| `location` / `ephemeral location` | Spatial graph nodes (or temporary episode-only locations) | `adjacent = [...]`, `monitors = [...]`; warns if occupied at episode end (`--strict`/`--finale` error) |
+| `fact` / `event fact` | World truths & observable events | `truth`, `public`, `common`, `known_by`, `keywords`, derived truth expressions |
 | `character` | Actors with static & mutable state | `name`, `bio`, `arc`, `goal`, `const`, `state { alive, location, knowledge, var ... }` |
 | `persona` | Masked identities / alter egos | Hides civil identities from unauthorized audit contexts |
-| `trait` / `pred` | Reusable traits & custom predicates | Parameterized domain logic for cleaner laws |
-| `item` | Tracked physical props & clues | `owner`, `container` (nested items), `location`, `secret` |
+| `trait` / `pred` | Reusable traits & custom predicates | Parameterized domain logic; traits support initial `knowledge = { ... }` |
+| `item` | Tracked physical props & clues | `owner`, `container`, `location`, `secret`, `name`, `keywords`, `destroyed` |
 | `world` | Global mutable state | Typed variables (`Bool`, `Int`, `Float`, `String`, optionals) |
-| `law` / `axiom` | Hard invariants & temporal obligations | `scope = step \| scene \| series`, `rule`, `description` |
-| `scene` | Narrative execution block | Supports `flashback scene` & `flashforward scene` (`from initial at ... with [...]`) |
+| `law` / `axiom` | Hard invariants & temporal obligations | `scope = step \| scene \| series` (`on step \| scene \| series`), supports `prev.*` in `step` & `scene` |
+| `scene` | Narrative execution block | Supports `@source L<start>-L<end>`, `flashback scene` & `flashforward scene` (`from initial at ... with [...]`) |
 
 ### Scene Commands
 
@@ -207,20 +225,23 @@ scene "Midnight_Handoff" {
 | :--- | :--- |
 | `requires <expr>` | Asserts a precondition before scene execution continues |
 | `set <target> = <expr> [by <Actor>]` | Mutates world, character, or item state; supports batch `set [A, B].f = v` |
-| `move <entity> to <location>` | Moves characters or unowned items across locations |
+| `move <entity> to <location>` | Moves characters (and coupled `attached_to` entities via BFS) or unowned items; blocks moving attached chars directly |
+| `attach <entities> to <host>` / `detach <entities>` | Couples/uncouples entities to move automatically with a host |
 | `transfer <item> to <owner\|container>` | Transfers ownership or nests items inside containers (`PhysicalTransfer` checked) |
+| `destroy <item> [by <Actor>]` | Marks an item as destroyed and releases contained items to its previous location |
 | `learn <char> <fact> as <state> [from <source> [via "<channel>"]]` | Records epistemic updates with provenance (`NoTelepathicKnowledge` checked) |
+| `observe <char> <fact> [as <state>] [of <target>] [via "<evidence>"]` | Records direct in-scene discovery (`via` required without `of`; secrets require `of <target>`) |
 | `forget <char> <fact>` | Removes or downgrades knowledge (amnesia, memory wipes, cover-ups) |
 | `checkpoint <name>` / `rewind <name> [keeping knowledge of ...]` | Snapshots and rewinds state for time loops & alternate branches |
 | `broadcast <fact> to <targets\|all>` | Propagates knowledge publicly or to a scoped audience |
-| `allow` / `assume` / `unmask` | Grants scoped permissions, asserts contextual assumptions, or reveals personas |
+| `allow` / `assume` / `unmask` | `allow <category> because "<reason>"`, `assume <char> as <persona>`, or `unmask <char>` |
 | `override [permanent] <law> because "<reason>"` | Suspends a law intentionally and queues the justification for semantic audit |
-| `action "<text>"` | Logs non-dialogue narrative beats into the execution timeline |
-| `dialogue <speaker>: "<line>"` | Enforces living speaker (`DeadSpeakerError`) & queues line for semantic audit |
+| `action` | Logs non-dialogue narrative beats (`action [<actor>:] "<text>"`) into the execution timeline |
+| `dialogue <speaker> [through <vessel\|"channel">]: "<line>"` | Enforces living speaker (`DeadSpeakerError`) & attributes epistemic/OOC audit to the real speaker |
 
 ### Operators, Epistemics & Safety
 
-- **Epistemic states:** `Knows`, `Believes`, `Suspects`, `Unaware` (structural equality with `Unaware` normalization).
+- **Epistemic states:** `Knows`, `KnowsFalse`, `Believes`, `Disbelieves`, `Suspects`, `Unaware` (structural equality with `Unaware` normalization).
 - **Logical & temporal operators:** `implies` (lowest precedence, right-associative, short-circuiting), `prev.*`, `forall`, `exists`, `count`, `once`, `eventually`, `within`.
 - **Built-in physical/narrative laws:** `PhysicalTransfer`, `NoTelepathicKnowledge`, `DeadSpeakerError`, `DivisionByZeroError`, `NumericOverflowError`.
 - **Static & runtime safety:** Unicode identifiers (full support for accented names), static null-safety with narrowing and optional chaining (`?.`), prototype-pollution isolation, and CRLF/LF-normalized content hashing.
@@ -230,8 +251,10 @@ scene "Midnight_Handoff" {
 ## ◆ CLI Reference
 
 ```text
-kanon check <file.kn | dir> [--json] [--no-color] [--finale] [--from-state <path>] [--audit-scope <mode>]
+kanon check <file.kn | dir> [--json] [--no-color] [--finale] [--strict] [--from-state <path>] [--audit-scope <mode>]
 kanon state <file.kn> [--format md|json] [--out <path>] [--chars <a,b>] [--locations <x,y>] [--compact] [--from-state <path>] [--finale] [--no-color]
+kanon export <file.kn> [--format fountain] [--out <path>] [--title <text>] [--include-notes] [--from-state <path>] [--finale] [--strict] [--no-color]
+kanon verify-source <file.kn> --source <roteiro.md|roteiro.fountain> [--source-format md|fountain] [--deterministic-only] [--dry-run] [--strict] [--strict-dialogue-coverage] [--scene <name>] [--json] [--out <path>]
 kanon audit <file.kn> [options]
 kanon report <dir> [--format md|json] [--json] [--out <path>] [--top <N>] [--lock-mode <mode>] [--audit-scope <mode>] [--max-facts <n>]
 kanon dismiss <file.kn> <item-id> --reason "<text>" [--lock <path>] [--lock-mode <mode>] [--from-state <path>] [--finale] [--audit-scope <mode>] [--max-facts <n>]
@@ -243,8 +266,10 @@ kanon --version
 
 | Command | Description |
 | :--- | :--- |
-| `check` | Lex, parse, type-check, and execute scenes deterministically across a file or recursive directory (skips `bible/`). |
+| `check` | Lex, parse, type-check, and execute scenes deterministically across a file or recursive directory (skips `bible/`). `--strict` promotes `EphemeralLocationOccupied` warnings to errors. |
 | `state` | Export the compiled canon state as a Markdown writer dossier (default) or a serialized `kanon.state.v1` JSON checkpoint. |
+| `export` | Export compiled episode scenes deterministically to Fountain (`.fountain`) screenplay format (`0` tokens); supports `--include-notes` and `--title`. |
+| `verify-source` | Validate scene-by-scene fidelity against `@source` anchors in a `.md` or `.fountain` source (Layer 1 deterministic + Layer 2 Decisions API with `.verify-source.lock` caching). |
 | `audit` | Build the deterministic semantic audit payload and run Gemini auditing (or dump JSON offline with `--dry-run`). |
 | `report` | Aggregate hard checks, overrides, audit verdicts, category rankings, and worst inconsistencies across a directory. |
 | `dismiss` | Record a human dismissal locked strictly to a specific audit item hash inside the lockfile. |
@@ -317,6 +342,9 @@ kanon/
 ├── assets/
 │   ├── logo-dark.png          # Logo for GitHub dark theme (#FAFAFA + #EF4444)
 │   └── logo-light.png         # Logo for GitHub light theme (#18181B + #EF4444)
+├── docs/
+│   ├── LANGUAGE.md            # Concise .kn syntax, types, epistemics & commands guide
+│   └── WORKFLOW.md            # Practical CLI, series checkpoints, verify-source & audit guide
 ├── src/
 │   ├── core/                  # Pure, zero-dependency compiler & runtime (browser-safe)
 │   │   ├── lexer.ts           # Unicode-aware tokenizer
@@ -326,7 +354,10 @@ kanon/
 │   │   ├── engine.ts          # Scene executor, time-loops, laws & epistemic state
 │   │   ├── compiler.ts        # High-level compile pipeline & Markdown state formatter
 │   │   ├── stateCheckpoint.ts # kanon.state.v1 serialization & drift validation
-│   │   ├── auditPayload.ts    # Deterministic relevance scoping & mask-aware whitelists
+│   │   ├── sourceParser.ts    # .fountain & .md/wiki-transcript scene slice parser
+│   │   ├── verifySource.ts    # Layer 1 deterministic + Layer 2 Decisions fidelity verifier
+│   │   ├── fountainExport.ts  # Deterministic Fountain 1.1 exporter (0 tokens)
+│   │   ├── auditPayload.ts    # Deterministic relevance scoping & surgical item hashing
 │   │   ├── auditCage.ts       # Receipt schema & grounding verification
 │   │   ├── auditRunner.ts     # Concurrent audit runner with lockfile caching
 │   │   ├── lockfile.ts        # Hash-bound lockfile & dismissal logic
@@ -337,9 +368,10 @@ kanon/
 │   │   ├── gemini.ts          # Gemini Generate structured-JSON provider
 │   │   └── keyPool.ts         # Sliding-window TPM/RPM rotation, retry & redaction
 │   ├── audit/
-│   │   └── lockfileFs.ts      # Atomic per-episode & legacy lockfile persistence
+│   │   ├── lockfileFs.ts          # Atomic per-episode & legacy lockfile persistence
+│   │   └── verifySourceCacheFs.ts # Atomic .verify-source.lock persistence
 │   ├── fs/                    # Node.js filesystem adapters for imports & checkpoints
-│   └── cli.ts                 # CLI entry point (check, state, audit, report, dismiss)
+│   └── cli.ts                 # CLI entry point (check, state, export, verify-source, audit, report, dismiss)
 ├── .env.example
 ├── .github/workflows/ci.yml   # GitHub Actions CI (Node 20 & 22)
 ├── LICENSE

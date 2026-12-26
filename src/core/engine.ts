@@ -12,6 +12,7 @@ import {
   computeAuditItemId,
   computeSnapshotDiff,
   finalizeAuditPayload,
+  type MediatedThroughInfo,
   type OverrideParticipantContext,
   type RecentOverrideSummary,
   type RuleStateValue,
@@ -21,6 +22,7 @@ import {
   type SceneParticipantSummary,
   type SceneTimelineEventSummary,
   selectRelevantFacts,
+  selectRelevantItems,
   selectRelevantWorldVars,
   summarizeFacts,
 } from "./auditPayload.js";
@@ -52,6 +54,8 @@ export interface ExecuteOptions {
   lawActiveFromScene?: ReadonlyMap<string, number>;
   /** When true, open `scope = series` temporal obligations fail as hard errors instead of PendingSeriesObligation warnings. */
   finale?: boolean;
+  /** When true, hygiene warnings such as EphemeralLocationOccupiedWarning fail as hard errors. */
+  strict?: boolean;
   /** Optional serialized state checkpoint to resume execution from. */
   initialState?: KanonStateCheckpoint;
   /** Audit payload scoping strategy: "auto" (default), "scoped", or "full". */
@@ -85,6 +89,7 @@ export function cloneSnapshot(snap: Snapshot, nextSceneName: string): Snapshot {
       alive: ch.alive,
       location: ch.location,
       persona: ch.persona,
+      ...(ch.attached_to ? { attached_to: ch.attached_to } : {}),
       goal: ch.goal,
       ...(ch.arc !== undefined && ch.arc.length > 0 ? { arc: ch.arc } : {}),
       knowledge: cloneRecord(ch.knowledge),
@@ -97,6 +102,7 @@ export function cloneSnapshot(snap: Snapshot, nextSceneName: string): Snapshot {
       owner: it.owner,
       container: it.container,
       location: it.location,
+      ...(it.destroyed ? { destroyed: true } : {}),
       custom: cloneRecord(it.custom),
     });
   }
@@ -753,6 +759,7 @@ export function evaluateExpr(
         if (prop === "alive") return ch?.alive ?? false;
         if (prop === "location") return ch?.location ?? null;
         if (prop === "persona") return ch?.persona ?? null;
+        if (prop === "attached_to") return ch?.attached_to ?? null;
         if (prop === "knowledge") return ch?.knowledge ?? {};
         if (prop === "name") return meta?.name ?? sym.name;
         if (prop === "bio") return meta?.bio ?? "";
@@ -770,6 +777,8 @@ export function evaluateExpr(
         if (prop === "location") {
           return resolveEffectiveItemLocation(sym.name, currSnap);
         }
+        if (prop === "destroyed") return Boolean(it?.destroyed);
+        if (prop === "name") return meta?.name ?? sym.name;
         if (meta && hasOwn(meta.consts, prop)) return getOwn(meta.consts, prop) ?? null;
         if (it && hasOwn(it.custom, prop)) return getOwn(it.custom, prop) ?? null;
         return null;
@@ -1079,6 +1088,7 @@ interface PendingDialogueDraft {
   activePersonaName?: string;
   activePersonaBio?: string;
   spokenAs?: string;
+  mediatedThrough?: MediatedThroughInfo;
   audiencePerception?: AudiencePerception[];
   presentCharacters: string[];
   nearbyCharacters: string[];
@@ -1088,6 +1098,7 @@ interface PendingDialogueDraft {
   worldState: Record<string, RuntimeValue>;
   itemOwnership: Record<string, string | null>;
   itemStates: Record<string, Record<string, RuntimeValue>>;
+  itemsAtLine: Snapshot["items"];
   sceneDialogueHistory: { speaker: string; text: string }[];
   sceneEvents?: SceneTimelineEventSummary[];
   text: string;
@@ -1188,13 +1199,20 @@ function collectBlamePaths(
       if (!objId) return;
       const sym = program.symbols.get(objId);
       if (sym?.kind === "Character") {
-        if (prop === "alive" || prop === "location" || prop === "persona" || prop === "goal" || prop === "arc") {
+        if (
+          prop === "alive" ||
+          prop === "location" ||
+          prop === "persona" ||
+          prop === "attached_to" ||
+          prop === "goal" ||
+          prop === "arc"
+        ) {
           out.add(`characters.${sym.name}.${prop}`);
         } else if (prop !== "knowledge" && prop !== "name" && prop !== "bio") {
           out.add(`characters.${sym.name}.custom.${prop}`);
         }
       } else if (sym?.kind === "Item") {
-        if (prop === "owner" || prop === "container" || prop === "location") {
+        if (prop === "owner" || prop === "container" || prop === "location" || prop === "destroyed") {
           out.add(`items.${sym.name}.${prop}`);
         } else {
           out.add(`items.${sym.name}.custom.${prop}`);
@@ -1428,13 +1446,18 @@ function explainFailure(
 export function execute(program: CheckedProgram, options?: ExecuteOptions): ExecutionResult {
   const targetStartSceneIndex = options?.targetStartSceneIndex ?? 0;
   const finale = options?.finale ?? false;
+  const strict = options?.strict ?? false;
   const initialState = options?.initialState;
   const maxAuditFacts = Math.max(1, Math.floor(options?.maxAuditFacts ?? 25));
   const auditScopeMode = options?.auditScope ?? "auto";
-  const shouldScopeAudit = (totalFacts: number, totalWorldVars: number): boolean => {
+  const shouldScopeAudit = (
+    totalFacts: number,
+    totalWorldVars: number,
+    totalItems = 0,
+  ): boolean => {
     if (auditScopeMode === "full") return false;
     if (auditScopeMode === "scoped") return true;
-    return totalFacts > 15 || totalWorldVars > 10;
+    return totalFacts > 15 || totalWorldVars > 10 || totalItems > 8;
   };
   const getLawStartScene = (lawId: string): number =>
     options?.lawActiveFromScene?.get(lawId) ?? 0;
@@ -1479,12 +1502,14 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
       if (cpChar.location !== null && !locationSet.has(cpChar.location)) {
         if (emitDiagnostics) {
           diagnostics.push({
-            code: "CheckpointLoadError",
-            severity: "error",
-            message: `Checkpoint reference error in ${contextLabel}: character '${charId}' references removed location '${cpChar.location}'.`,
+            code: "TransientLocationResetWarning",
+            severity: "warning",
+            message: `Checkpoint ${contextLabel}: character '${charId}' was in transient location '${cpChar.location}' (not declared in current script); reset location to null.`,
             span: cpSyntheticSpan,
+            hint: "Declare the location in the bible if it should persist across blocks, or move the character at the start of this episode.",
           });
         }
+        target.location = null;
       } else {
         target.location = cpChar.location;
       }
@@ -1505,6 +1530,23 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         }
       } else {
         target.persona = null;
+      }
+      if (cpChar.attached_to) {
+        if (!hasOwn(targetSnap.characters, cpChar.attached_to) || cpChar.attached_to === charId) {
+          if (emitDiagnostics) {
+            diagnostics.push({
+              code: "CheckpointLoadError",
+              severity: "error",
+              message: `Checkpoint reference error in ${contextLabel}: character '${charId}' references invalid/removed attachment host '${cpChar.attached_to}'.`,
+              span: cpSyntheticSpan,
+            });
+          }
+          delete target.attached_to;
+        } else {
+          target.attached_to = cpChar.attached_to;
+        }
+      } else {
+        delete target.attached_to;
       }
       target.goal = cpChar.goal;
       if (cpChar.arc !== undefined && cpChar.arc.length > 0) target.arc = cpChar.arc;
@@ -1565,15 +1607,21 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
       if (cpItem.location !== null && !locationSet.has(cpItem.location)) {
         if (emitDiagnostics) {
           diagnostics.push({
-            code: "CheckpointLoadError",
-            severity: "error",
-            message: `Checkpoint reference error in ${contextLabel}: item '${itemId}' location '${cpItem.location}' does not exist in current bible.`,
+            code: "TransientLocationResetWarning",
+            severity: "warning",
+            message: `Checkpoint ${contextLabel}: item '${itemId}' was in transient location '${cpItem.location}' (not declared in current script); reset location to null.`,
             span: cpSyntheticSpan,
+            hint: "Declare the location in the bible if it should persist across blocks, or reposition the item in this episode.",
           });
         }
         target.location = null;
       } else {
         target.location = cpItem.location;
+      }
+      if (cpItem.destroyed) {
+        target.destroyed = true;
+      } else {
+        delete target.destroyed;
       }
       for (const [ik, iv] of Object.entries(cpItem.custom)) {
         const varType = getOwn(schema?.varTypes, ik);
@@ -1798,6 +1846,26 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           if (!isEntityActiveAtScene(program, "characters", charId, activeSceneIdx)) continue;
           if (!hasOwn(ch.knowledge, factId)) {
             setOwn(ch.knowledge, factId, "Knows");
+          }
+        }
+      }
+      // Apply known_by = [...] on newly true derived fact when not degrading
+      if (fact.knownBy && fact.knownBy.length > 0 && newTruth && oldTruth === undefined) {
+        for (const target of fact.knownBy) {
+          const sym = program.symbols.get(target);
+          if (sym?.kind === "Character") {
+            const ch = getOwn(snap.characters, sym.name);
+            if (ch && !hasOwn(ch.knowledge, factId)) {
+              setOwn(ch.knowledge, factId, "Knows");
+            }
+          } else if (sym?.kind === "Trait") {
+            const members = getOwn(program.traitMembers, sym.name) ?? [];
+            for (const mId of members) {
+              const ch = getOwn(snap.characters, mId);
+              if (ch && !hasOwn(ch.knowledge, factId)) {
+                setOwn(ch.knowledge, factId, "Knows");
+              }
+            }
           }
         }
       }
@@ -2040,7 +2108,23 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     let sceneEvalPrevSnap: Snapshot = isIsolatedTimeline ? currSnap : prevSnap;
     let rewoundInScene = false;
     const sceneTouchedFacts = new Set<string>();
+    const sceneTouchedItems = new Set<string>();
     const sceneChangedWorldVars = new Set<string>();
+
+    const collectOverrideItemRefs = (overrides: readonly RecentOverrideSummary[]): Set<string> => {
+      const refs = new Set<string>();
+      const dummyWorld = new Set<string>();
+      for (const ov of overrides) {
+        const lawObj = getOwn(program.lawsById, ov.lawId);
+        if (!lawObj) continue;
+        const idents = new Set<string>();
+        collectExprRefs(lawObj.rule, idents, dummyWorld, program.predicates);
+        for (const id of idents) {
+          if (program.symbols.get(id)?.kind === "Item") refs.add(id);
+        }
+      }
+      return refs;
+    };
 
     // Evaluate newly introduced derived facts when an episode introduces new entities at sceneIdx
     if (program.entityActiveFromScene) {
@@ -2147,7 +2231,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     const resolveSceneActor = (
       ident: IdentNode,
       stmtSpan: Span,
-      verb: "action" | "set" | "broadcast",
+      verb: "action" | "set" | "broadcast" | "destroy",
     ): { actorId: string; activePersona: string | null; displayName: string } | null => {
       const sym = program.symbols.get(ident.name);
       let actorId = ident.name;
@@ -2344,7 +2428,11 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
       const stateDiff = computeSnapshotDiff(beforeCopy, afterCopy);
       const totalFactsCount = Object.keys(program.facts).length;
       const totalWorldCount = Object.keys(afterCopy.world).length;
-      const useScoped = shouldScopeAudit(totalFactsCount, totalWorldCount);
+      const useScoped = shouldScopeAudit(
+        totalFactsCount,
+        totalWorldCount,
+        Object.keys(afterCopy.items).length,
+      );
       const participantContext = collectOverrideParticipants(
         stateDiff,
         ruleStateValues,
@@ -2470,6 +2558,273 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           sceneOverrides.has(l.id),
       );
 
+    const hasActiveStepLawsWithPrev = (): boolean =>
+      program.laws.some(
+        (l) =>
+          l.scope === "step" &&
+          sceneIdx >= getLawStartScene(l.id) &&
+          !permanentlyOverridden.has(l.id) &&
+          exprUsesPrev(l.rule),
+      );
+
+    const needsStepSnapshot = (): boolean =>
+      hasOverriddenActiveStepLaws() || hasActiveStepLawsWithPrev();
+
+    const collectAttachedFollowers = (rootIds: ReadonlySet<string>): string[] => {
+      const visited = new Set<string>(rootIds);
+      const queue: string[] = [...rootIds];
+      const followers: string[] = [];
+      while (queue.length > 0) {
+        const hostId = queue.shift()!;
+        for (const [childId, child] of Object.entries(currSnap.characters)) {
+          if (child.attached_to === hostId && !visited.has(childId)) {
+            visited.add(childId);
+            followers.push(childId);
+            queue.push(childId);
+          }
+        }
+      }
+      return followers;
+    };
+
+    const resolveCharIdOrPersona = (
+      ident: IdentNode,
+      stmtSpan: Span,
+      verb: "observe" | "attach" | "detach",
+    ): { charId: string; personaId: string | null; displayName: string } | null => {
+      const sym = program.symbols.get(ident.name);
+      if (sym?.kind === "Persona") {
+        const pMeta = getOwn(program.personas, sym.name);
+        if (!pMeta) return null;
+        const ownerState = getOwn(currSnap.characters, pMeta.character);
+        if (!ownerState) return null;
+        if (verb === "observe" && ownerState.persona !== pMeta.id) {
+          diagnostics.push({
+            code: "InactivePersonaError",
+            severity: "error",
+            message: `Persona '${pMeta.id}' is not active for '${pMeta.character}' in scene "${scene.name}".`,
+            span: stmtSpan,
+            hint: `Use \`assume ${pMeta.character} as ${pMeta.id}\` before referencing '${pMeta.id}'.`,
+          });
+          return null;
+        }
+        return { charId: pMeta.character, personaId: pMeta.id, displayName: pMeta.id };
+      }
+      const ch = getOwn(currSnap.characters, ident.name);
+      if (!ch) return null;
+      return { charId: ident.name, personaId: null, displayName: ch.persona ?? ident.name };
+    };
+
+    const isAncestorAttached = (possibleAncestorId: string, charId: string): boolean => {
+      const visited = new Set<string>();
+      let cur: string | null = charId;
+      while (cur !== null && !visited.has(cur)) {
+        visited.add(cur);
+        const ch: Snapshot["characters"][string] | undefined = getOwn(currSnap.characters, cur);
+        if (!ch || !ch.attached_to) return false;
+        if (ch.attached_to === possibleAncestorId) return true;
+        cur = ch.attached_to;
+      }
+      return false;
+    };
+
+    const moveCharAndOwnedItems = (charId: string, newLoc: string | null, stmtSpan: Span): void => {
+      const ch = getOwn(currSnap.characters, charId);
+      if (!ch) return;
+      activeCharacterIds.add(charId);
+      ch.location = newLoc;
+      recordBlame(`characters.${charId}.location`, stmtSpan, sceneIdx);
+      for (const [itemId, it] of Object.entries(currSnap.items)) {
+        if (it.owner === charId && !it.destroyed) {
+          it.location = newLoc;
+          recordBlame(`items.${itemId}.location`, stmtSpan, sceneIdx);
+          syncContainedItemLocations(itemId, newLoc, currSnap, stmtSpan, sceneIdx, recordBlame);
+        }
+      }
+    };
+
+    const moveCharactersWithAttachments = (
+      charIds: string[],
+      newLoc: string | null,
+      stmtSpan: Span,
+    ): { moved: string[]; followers: string[]; blocked: boolean } => {
+      const explicitSet = new Set(charIds);
+      const validRoots: string[] = [];
+      let blocked = false;
+      for (const cId of charIds) {
+        const ch = getOwn(currSnap.characters, cId);
+        if (!ch) continue;
+        if (ch.attached_to) {
+          const hostId = ch.attached_to;
+          const hostState = getOwn(currSnap.characters, hostId);
+          // Allowed iff host is moving together in the same command OR destination already equals host's location
+          if (!explicitSet.has(hostId) && hostState && hostState.location !== newLoc) {
+            diagnostics.push({
+              code: "AttachedCharacterMoveError",
+              severity: "error",
+              message: `Character '${cId}' is attached to '${hostId}' and cannot move independently to '${newLoc ?? "null"}' in scene "${scene.name}".`,
+              span: stmtSpan,
+              hint: `Call \`detach ${cId}\` before moving '${cId}', or move '${hostId}' (or both \`[${hostId}, ${cId}]\`) instead.`,
+            });
+            blocked = true;
+            continue;
+          }
+        }
+        validRoots.push(cId);
+      }
+      if (validRoots.length === 0) {
+        return { moved: [], followers: [], blocked };
+      }
+      const rootSet = new Set(validRoots);
+      const followers = collectAttachedFollowers(rootSet);
+      const movedLabels: string[] = [];
+      for (const cId of validRoots) {
+        moveCharAndOwnedItems(cId, newLoc, stmtSpan);
+        const ch = getOwn(currSnap.characters, cId);
+        movedLabels.push(ch?.persona ?? cId);
+      }
+      const followerLabels: string[] = [];
+      for (const fId of followers) {
+        moveCharAndOwnedItems(fId, newLoc, stmtSpan);
+        const ch = getOwn(currSnap.characters, fId);
+        followerLabels.push(ch?.persona ?? fId);
+      }
+      return { moved: movedLabels, followers: followerLabels, blocked };
+    };
+
+function exprUsesPrevPersona(expr: Expr, charId: string): boolean {
+  const targetMatches = (e: Expr): boolean => {
+    if (e.kind === "MemberExpr" && e.property.name === "persona" && e.object.kind === "IdentExpr") {
+      return e.object.name === charId;
+    }
+    return false;
+  };
+  let found = false;
+  const walk = (node: Expr | null | undefined): void => {
+    if (!node || found) return;
+    switch (node.kind) {
+      case "PrevExpr":
+        if (targetMatches(node.target)) {
+          found = true;
+          return;
+        }
+        walk(node.target);
+        return;
+      case "MemberExpr":
+        walk(node.object);
+        return;
+      case "IndexExpr":
+        walk(node.object);
+        walk(node.index);
+        return;
+      case "UnaryExpr":
+        walk(node.operand);
+        return;
+      case "BinaryExpr":
+        walk(node.left);
+        walk(node.right);
+        return;
+      case "CallExpr":
+        for (const a of node.args) walk(a);
+        return;
+      case "QuantifierExpr":
+        walk(node.filter);
+        walk(node.body);
+        return;
+      case "CountExpr":
+        walk(node.filter);
+        return;
+      case "TemporalExpr":
+      case "WithinExpr":
+        walk(node.expr);
+        return;
+      default:
+        return;
+    }
+  };
+  walk(expr);
+  return found;
+}
+
+    const unmaskViolatedLaws = new Set<string>();
+    const checkUnmaskLaws = (charId: string, stmtSpan: Span, beforeStep: Snapshot): void => {
+      for (const law of program.laws) {
+        if (
+          law.scope !== "scene" ||
+          sceneIdx < getLawStartScene(law.id) ||
+          permanentlyOverridden.has(law.id) ||
+          !exprUsesPrevPersona(law.rule, charId)
+        ) {
+          continue;
+        }
+        const tracker = vacuityTrackers.get(law.id)!;
+        const evalCtx: TraceContext = {
+          snapshots: [beforeStep, currSnap],
+          currentIndex: 1,
+          latchedOnce: sceneOnceLatches,
+          activeSceneIdx: sceneIdx,
+        };
+        let holds: boolean;
+        try {
+          holds = Boolean(
+            evaluateExpr(law.rule, program, beforeStep, currSnap, undefined, tracker, evalCtx),
+          );
+        } catch (err) {
+          if (err instanceof EvalRuntimeError) {
+            continue;
+          }
+          throw err;
+        }
+        if (holds) continue;
+        const explanation = explainFailure(law.rule, program, beforeStep, currSnap, undefined, evalCtx);
+        if (law.isAxiom) {
+          unmaskViolatedLaws.add(law.id);
+          diagnostics.push({
+            code: "AxiomViolationError",
+            severity: "error",
+            message: `Scene "${scene.name}" violates axiom '${law.id}' at unmask of '${charId}': ${law.ruleSource}`,
+            span: stmtSpan,
+            related: [
+              {
+                message: `Axiom '${law.id}' is defined here${law.description ? `: ${law.description}` : "."}`,
+                span: law.span,
+              },
+            ],
+            ...(Object.keys(explanation.counterexample).length > 0
+              ? { counterexample: explanation.counterexample }
+              : {}),
+            ...(explanation.trace.length > 0 ? { trace: explanation.trace } : {}),
+            hint: `Axioms cannot be overridden. Move '${charId}' to a safe location before \`unmask ${charId}\`.`,
+          });
+        } else {
+          const ov = sceneOverrides.get(law.id);
+          if (!ov) {
+            unmaskViolatedLaws.add(law.id);
+            diagnostics.push({
+              code: "LawViolationError",
+              severity: "error",
+              message: `Scene "${scene.name}" violates law '${law.id}' at unmask of '${charId}': ${law.ruleSource}`,
+              span: stmtSpan,
+              related: [
+                {
+                  message: `Law '${law.id}' is defined here${law.description ? `: ${law.description}` : "."}`,
+                  span: law.span,
+                },
+              ],
+              ...(Object.keys(explanation.counterexample).length > 0
+                ? { counterexample: explanation.counterexample }
+                : {}),
+              ...(explanation.trace.length > 0 ? { trace: explanation.trace } : {}),
+              hint: `Move '${charId}' to an isolated location before \`unmask ${charId}\`, or add \`override ${law.id} because "..."\`.`,
+            });
+          } else if (!ov.used) {
+            const ruleStateValues = collectRuleStateValues(law.rule, program, beforeStep, currSnap);
+            recordOverrideUse(ov, law, beforeStep, currSnap, ruleStateValues, stmtSpan.start.offset);
+          }
+        }
+      }
+    };
+
     const checkStepLaws = (stmtSpan: Span, beforeStep: Snapshot): void => {
       for (const law of program.laws) {
         if (
@@ -2484,9 +2839,9 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         let holds: boolean;
         try {
           holds = Boolean(
-            evaluateExpr(law.rule, program, currSnap, currSnap, undefined, tracker, {
-              snapshots: [currSnap],
-              currentIndex: 0,
+            evaluateExpr(law.rule, program, beforeStep, currSnap, undefined, tracker, {
+              snapshots: [beforeStep, currSnap],
+              currentIndex: 1,
               latchedOnce: sceneOnceLatches,
               activeSceneIdx: sceneIdx,
             }),
@@ -2507,9 +2862,9 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         }
         if (holds) continue;
 
-        const explanation = explainFailure(law.rule, program, currSnap, currSnap, undefined, {
-          snapshots: [currSnap],
-          currentIndex: 0,
+        const explanation = explainFailure(law.rule, program, beforeStep, currSnap, undefined, {
+          snapshots: [beforeStep, currSnap],
+          currentIndex: 1,
           latchedOnce: sceneOnceLatches,
           activeSceneIdx: sceneIdx,
         });
@@ -2533,6 +2888,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             hint: `Axioms cannot be overridden. Fix this state mutation in "${scene.name}".`,
           });
         } else {
+          if (unmaskViolatedLaws.has(law.id)) continue;
           const ov = sceneOverrides.get(law.id);
           if (!ov) {
             diagnostics.push({
@@ -2553,7 +2909,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
               hint: `Fix the state mutation in "${scene.name}", or add \`override ${law.id} because "..."\`.`,
             });
           } else if (!ov.used) {
-            const ruleStateValues = collectRuleStateValues(law.rule, program, currSnap, currSnap);
+            const ruleStateValues = collectRuleStateValues(law.rule, program, beforeStep, currSnap);
             recordOverrideUse(ov, law, beforeStep, currSnap, ruleStateValues, stmtSpan.start.offset);
           }
         }
@@ -2564,6 +2920,12 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     for (const stmt of scene.statements) {
       switch (stmt.kind) {
         case "RequiresStmt": {
+          const reqIdents = new Set<string>();
+          const reqWorld = new Set<string>();
+          collectExprRefs(stmt.expr, reqIdents, reqWorld, program.predicates);
+          for (const id of reqIdents) {
+            if (program.symbols.get(id)?.kind === "Item") sceneTouchedItems.add(id);
+          }
           try {
             const ok = Boolean(
               evaluateExpr(stmt.expr, program, prevSnap, currSnap, undefined, undefined, liveTraceCtx),
@@ -2657,7 +3019,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             }
           }
 
-          const hasStepLaws = hasOverriddenActiveStepLaws();
+          const hasStepLaws = needsStepSnapshot();
           const beforeStep = hasStepLaws ? cloneSnapshot(currSnap, scene.name) : currSnap;
           const beforeFactTruths = resolvedActor ? cloneRecord(currSnap.factTruths) : null;
           const bySuffix = resolvedActor ? ` (by ${resolvedActor.displayName})` : "";
@@ -2671,7 +3033,17 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             const sym = program.symbols.get(objName);
             if (sym?.kind === "Item") {
               const it = getOwn(currSnap.items, objName);
+              if (it?.destroyed) {
+                diagnostics.push({
+                  code: "DestroyedItemError",
+                  severity: "error",
+                  message: `Cannot modify destroyed item '${objName}' in scene "${scene.name}".`,
+                  span: stmt.span,
+                });
+                break;
+              }
               if (it) {
+                sceneTouchedItems.add(objName);
                 setOwn(it.custom, fieldName, value);
                 recordBlame(`items.${objName}.custom.${fieldName}`, stmt.span, sceneIdx);
                 sceneStepLog.push(`[set] ${objName}.${fieldName} = ${JSON.stringify(value)}${bySuffix}`);
@@ -2695,25 +3067,13 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
                 } else if (fieldName === "location") {
                   const oldLoc = ch.location;
                   const newLoc = value as string | null;
-                  ch.location = newLoc;
-                  recordBlame(`characters.${objName}.location`, stmt.span, sceneIdx);
-                  sceneStepLog.push(
-                    `[move] ${ch.persona ?? objName}: ${oldLoc ?? "null"} -> ${newLoc ?? "null"}${bySuffix}`,
-                  );
-                  // Keep owned items (and anything nested inside them) synchronized with owner's location
-                  for (const [itemId, it] of Object.entries(currSnap.items)) {
-                    if (it.owner === objName) {
-                      it.location = newLoc;
-                      recordBlame(`items.${itemId}.location`, stmt.span, sceneIdx);
-                      syncContainedItemLocations(
-                        itemId,
-                        newLoc,
-                        currSnap,
-                        stmt.span,
-                        sceneIdx,
-                        recordBlame,
-                      );
-                    }
+                  const res = moveCharactersWithAttachments([objName], newLoc, stmt.span);
+                  if (res.moved.length > 0) {
+                    const attNote =
+                      res.followers.length > 0 ? ` (+attached: ${res.followers.join(", ")})` : "";
+                    sceneStepLog.push(
+                      `[move] ${ch.persona ?? objName}: ${oldLoc ?? "null"} -> ${newLoc ?? "null"}${attNote}${bySuffix}`,
+                    );
                   }
                 } else {
                   setOwn(ch.custom, fieldName, value);
@@ -2773,10 +3133,11 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             : null;
           if (stmt.actor && !resolvedActor) break;
 
-          const beforeStep = hasOverriddenActiveStepLaws() ? cloneSnapshot(currSnap, scene.name) : currSnap;
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : currSnap;
           const beforeFactTruths = resolvedActor ? cloneRecord(currSnap.factTruths) : null;
           const bySuffix = resolvedActor ? ` (by ${resolvedActor.displayName})` : "";
           const mutatedLabels: string[] = [];
+          const batchMoveCharIds: string[] = [];
 
           for (const obj of stmt.objects) {
             const objName = obj.name;
@@ -2804,7 +3165,17 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
                 }
               }
               const it = getOwn(currSnap.items, objName);
+              if (it?.destroyed) {
+                diagnostics.push({
+                  code: "DestroyedItemError",
+                  severity: "error",
+                  message: `Cannot modify destroyed item '${objName}' in scene "${scene.name}".`,
+                  span: stmt.span,
+                });
+                continue;
+              }
               if (it) {
+                sceneTouchedItems.add(objName);
                 setOwn(it.custom, fieldName, value);
                 recordBlame(`items.${objName}.custom.${fieldName}`, stmt.span, sceneIdx);
                 mutatedLabels.push(objName);
@@ -2832,21 +3203,24 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
                 ch.arc = String(value);
                 recordBlame(`characters.${objName}.arc`, stmt.span, sceneIdx);
               } else if (fieldName === "location") {
-                const newLoc = value as string | null;
-                ch.location = newLoc;
-                recordBlame(`characters.${objName}.location`, stmt.span, sceneIdx);
-                for (const [itemId, it] of Object.entries(currSnap.items)) {
-                  if (it.owner === objName) {
-                    it.location = newLoc;
-                    recordBlame(`items.${itemId}.location`, stmt.span, sceneIdx);
-                    syncContainedItemLocations(itemId, newLoc, currSnap, stmt.span, sceneIdx, recordBlame);
-                  }
-                }
+                batchMoveCharIds.push(objName);
+                continue;
               } else {
                 setOwn(ch.custom, fieldName, value);
                 recordBlame(`characters.${objName}.custom.${fieldName}`, stmt.span, sceneIdx);
               }
               mutatedLabels.push(ch.persona ?? objName);
+            }
+          }
+          if (batchMoveCharIds.length > 0) {
+            const newLoc = value as string | null;
+            const res = moveCharactersWithAttachments(batchMoveCharIds, newLoc, stmt.span);
+            if (res.moved.length > 0) {
+              const attNote =
+                res.followers.length > 0 ? ` (+attached: ${res.followers.join(", ")})` : "";
+              sceneStepLog.push(
+                `[move] ${res.moved.join(", ")} -> ${newLoc ?? "null"}${attNote}${bySuffix}`,
+              );
             }
           }
           if (mutatedLabels.length > 0) {
@@ -2875,25 +3249,16 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         }
         case "MoveStmt": {
           const newLoc = stmt.to ? stmt.to.name : null;
-          const beforeStep = hasOverriddenActiveStepLaws() ? cloneSnapshot(currSnap, scene.name) : currSnap;
-          const movedNames: string[] = [];
-          for (const c of stmt.characters) {
-            const ch = getOwn(currSnap.characters, c.name);
-            if (!ch) continue;
-            activeCharacterIds.add(c.name);
-            ch.location = newLoc;
-            recordBlame(`characters.${c.name}.location`, stmt.span, sceneIdx);
-            for (const [itemId, it] of Object.entries(currSnap.items)) {
-              if (it.owner === c.name) {
-                it.location = newLoc;
-                recordBlame(`items.${itemId}.location`, stmt.span, sceneIdx);
-                syncContainedItemLocations(itemId, newLoc, currSnap, stmt.span, sceneIdx, recordBlame);
-              }
-            }
-            movedNames.push(ch.persona ?? c.name);
-          }
-          if (movedNames.length > 0) {
-            sceneStepLog.push(`[move] ${movedNames.join(", ")} -> ${newLoc ?? "null"}`);
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : currSnap;
+          const res = moveCharactersWithAttachments(
+            stmt.characters.map((c) => c.name),
+            newLoc,
+            stmt.span,
+          );
+          if (res.moved.length > 0) {
+            const attNote =
+              res.followers.length > 0 ? ` (+attached: ${res.followers.join(", ")})` : "";
+            sceneStepLog.push(`[move] ${res.moved.join(", ")} -> ${newLoc ?? "null"}${attNote}`);
           }
           syncSceneFacts(stmt.span, true);
           checkStepLaws(stmt.span, beforeStep);
@@ -2902,11 +3267,25 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         case "TransferStmt": {
           const item = getOwn(currSnap.items, stmt.item.name);
           if (item) {
+            if (item.destroyed) {
+              diagnostics.push({
+                code: "DestroyedItemError",
+                severity: "error",
+                message: `Cannot transfer destroyed item '${stmt.item.name}' in scene "${scene.name}".`,
+                span: stmt.span,
+              });
+              break;
+            }
             const fromId = item.owner;
             if (fromId !== null) activeCharacterIds.add(fromId);
             const fromContainerId = item.container;
+            sceneTouchedItems.add(stmt.item.name);
+            if (fromContainerId !== null) sceneTouchedItems.add(fromContainerId);
+            if (stmt.to && program.symbols.get(stmt.to.name)?.kind === "Item") {
+              sceneTouchedItems.add(stmt.to.name);
+            }
             const fromLoc = resolveEffectiveItemLocation(stmt.item.name, currSnap);
-            const stepLawsActive = hasOverriddenActiveStepLaws();
+            const stepLawsActive = needsStepSnapshot();
             // Lazy snapshot clone: avoid full deep copy unless step laws are active or an override triggers
             let beforeStep: Snapshot = currSnap;
             if (stepLawsActive || stmt.inlineOverride || sceneOverrides.has("PhysicalTransfer")) {
@@ -2921,6 +3300,16 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
               const toSym = program.symbols.get(toId);
               if (toSym?.kind === "Character") activeCharacterIds.add(toId);
               if (toSym?.kind === "Item") {
+                const toItem = getOwn(currSnap.items, toId);
+                if (toItem?.destroyed) {
+                  diagnostics.push({
+                    code: "DestroyedItemError",
+                    severity: "error",
+                    message: `Cannot transfer '${stmt.item.name}' into destroyed item '${toId}' in scene "${scene.name}".`,
+                    span: stmt.span,
+                  });
+                  break;
+                }
                 if (toId === stmt.item.name || isItemAncestorOf(stmt.item.name, toId, currSnap)) {
                   diagnostics.push({
                     code: "CyclicItemContainerError",
@@ -3157,7 +3546,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
               });
               break;
             }
-            const stepLawsActive = hasOverriddenActiveStepLaws();
+            const stepLawsActive = needsStepSnapshot();
             const beforeStep =
               stepLawsActive || stmt.inlineOverride || sceneOverrides.has("NoTelepathicKnowledge")
                 ? cloneSnapshot(currSnap, scene.name)
@@ -3373,13 +3762,272 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           }
           break;
         }
+        case "ObserveStmt": {
+          const resolvedObs = resolveCharIdOrPersona(stmt.observer, stmt.span, "observe");
+          if (!resolvedObs) break;
+          const obsCharId = resolvedObs.charId;
+          const ch = getOwn(currSnap.characters, obsCharId);
+          if (!ch) break;
+          activeCharacterIds.add(obsCharId);
+          if (!ch.alive) {
+            diagnostics.push({
+              code: "DeadLearnerError",
+              severity: "error",
+              message: `Dead character '${obsCharId}' cannot observe fact '${stmt.fact.name}' in scene "${scene.name}".`,
+              span: stmt.span,
+              hint: "Keep the character alive before this 'observe' statement.",
+            });
+            break;
+          }
+          if (ch.location === null) {
+            diagnostics.push({
+              code: "ObserverLocationError",
+              severity: "error",
+              message: `Character '${obsCharId}' has location 'null' and cannot observe fact '${stmt.fact.name}' in scene "${scene.name}".`,
+              span: stmt.span,
+              hint: `Move '${obsCharId}' to a physical location before using 'observe'.`,
+            });
+            break;
+          }
+          const factId = stmt.fact.name;
+          const newState = (stmt.state ? stmt.state.name : "Knows") as EpistemicState;
+          const factInfo = getOwn(program.facts, factId);
+          const liveTruth = getOwn(currSnap.factTruths, factId) ?? factInfo?.staticTruth;
+          if (factInfo && liveTruth !== undefined) {
+            if (newState === "Knows" && liveTruth === false) {
+              diagnostics.push({
+                code: "EpistemicError",
+                severity: "error",
+                message: `Character '${obsCharId}' cannot observe 'Knows' on currently false fact '${factId}' in scene "${scene.name}".`,
+                span: stmt.span,
+                related: [{ message: `Fact '${factId}' is defined here: ${factInfo.truthSource}`, span: factInfo.span }],
+                hint: "Nobody can 'Know' a falsehood. Use 'Believes' or 'Suspects' (or 'KnowsFalse').",
+              });
+              break;
+            }
+            if (newState === "KnowsFalse" && liveTruth === true) {
+              diagnostics.push({
+                code: "EpistemicError",
+                severity: "error",
+                message: `Character '${obsCharId}' cannot observe 'KnowsFalse' on currently true fact '${factId}' in scene "${scene.name}".`,
+                span: stmt.span,
+                related: [{ message: `Fact '${factId}' is defined here: ${factInfo.truthSource}`, span: factInfo.span }],
+                hint: "Nobody can 'KnowFalse' a true fact. Use 'Disbelieves' (or 'Knows').",
+              });
+              break;
+            }
+          }
+          let targetLogSuffix = "";
+          if (stmt.target) {
+            const tId = stmt.target.name;
+            const tSym = program.symbols.get(tId);
+            let targetLoc: string | null = null;
+            if (tSym?.kind === "Character") {
+              targetLoc = getOwn(currSnap.characters, tId)?.location ?? null;
+              activeCharacterIds.add(tId);
+            } else if (tSym?.kind === "Persona") {
+              const pMeta = getOwn(program.personas, tId);
+              if (pMeta) {
+                targetLoc = getOwn(currSnap.characters, pMeta.character)?.location ?? null;
+                activeCharacterIds.add(pMeta.character);
+              }
+            } else if (tSym?.kind === "Item") {
+              const it = getOwn(currSnap.items, tId);
+              if (it?.destroyed) {
+                diagnostics.push({
+                  code: "DestroyedItemError",
+                  severity: "error",
+                  message: `Cannot observe destroyed item '${tId}' in scene "${scene.name}".`,
+                  span: stmt.target.span,
+                });
+                break;
+              }
+              targetLoc = resolveEffectiveItemLocation(tId, currSnap);
+              sceneTouchedItems.add(tId);
+            } else if (tSym?.kind === "Location") {
+              targetLoc = tId;
+            }
+            if (!canObserveLocation(ch.location, targetLoc, program)) {
+              diagnostics.push({
+                code: "ObservationOutOfRangeError",
+                severity: "error",
+                message: `Character '${resolvedObs.displayName}' (at '${ch.location}') cannot observe target '${tId}' (at '${targetLoc ?? "null"}') in scene "${scene.name}".`,
+                span: stmt.span,
+                hint: "Move the observer to the same, adjacent, or a monitoring location before observing.",
+              });
+              break;
+            }
+            targetLogSuffix = ` of ${tId}`;
+          }
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : currSnap;
+          setOwn(ch.knowledge, factId, newState);
+          sceneTouchedFacts.add(factId);
+          recordBlame(`characters.${obsCharId}.knowledge[${factId}]`, stmt.span, sceneIdx);
+          const viaSuffix = stmt.via ? ` via ${JSON.stringify(stmt.via.value)}` : "";
+          sceneStepLog.push(`[observe] ${resolvedObs.displayName} ${factId} as ${newState}${targetLogSuffix}${viaSuffix}`);
+          syncSceneFacts(stmt.span, true);
+          checkStepLaws(stmt.span, beforeStep);
+          break;
+        }
+        case "AttachStmt": {
+          const resolvedHost = resolveCharIdOrPersona(stmt.host, stmt.span, "attach");
+          if (!resolvedHost) break;
+          const hostCharId = resolvedHost.charId;
+          const hostState = getOwn(currSnap.characters, hostCharId);
+          if (!hostState) break;
+          activeCharacterIds.add(hostCharId);
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : currSnap;
+          const attachedLabels: string[] = [];
+          for (const ent of stmt.entities) {
+            const resolvedEnt = resolveCharIdOrPersona(ent, stmt.span, "attach");
+            if (!resolvedEnt) continue;
+            const entCharId = resolvedEnt.charId;
+            const entState = getOwn(currSnap.characters, entCharId);
+            if (!entState) continue;
+            if (entCharId === hostCharId || isAncestorAttached(entCharId, hostCharId)) {
+              diagnostics.push({
+                code: "CyclicAttachmentError",
+                severity: "error",
+                message: `Cannot attach '${entCharId}' to '${hostCharId}': would create an attachment cycle.`,
+                span: stmt.span,
+                hint: "Attached entities must form an acyclic tree.",
+              });
+              continue;
+            }
+            if (entState.location !== hostState.location) {
+              diagnostics.push({
+                code: "AttachmentLocationError",
+                severity: "error",
+                message: `Cannot attach '${entCharId}' (at '${entState.location ?? "null"}') to '${hostCharId}' (at '${hostState.location ?? "null"}'): different locations in scene "${scene.name}".`,
+                span: stmt.span,
+                hint: "Move both characters to the same location before calling 'attach'.",
+              });
+              continue;
+            }
+            activeCharacterIds.add(entCharId);
+            entState.attached_to = hostCharId;
+            recordBlame(`characters.${entCharId}.attached_to`, stmt.span, sceneIdx);
+            attachedLabels.push(resolvedEnt.displayName);
+          }
+          if (attachedLabels.length > 0) {
+            sceneStepLog.push(`[attach] ${attachedLabels.join(", ")} -> ${resolvedHost.displayName}`);
+          }
+          syncSceneFacts(stmt.span, true);
+          checkStepLaws(stmt.span, beforeStep);
+          break;
+        }
+        case "DetachStmt": {
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : currSnap;
+          const detachedLabels: string[] = [];
+          for (const ent of stmt.entities) {
+            const resolvedEnt = resolveCharIdOrPersona(ent, stmt.span, "detach");
+            if (!resolvedEnt) continue;
+            const entCharId = resolvedEnt.charId;
+            const entState = getOwn(currSnap.characters, entCharId);
+            if (!entState) continue;
+            activeCharacterIds.add(entCharId);
+            delete entState.attached_to;
+            recordBlame(`characters.${entCharId}.attached_to`, stmt.span, sceneIdx);
+            detachedLabels.push(resolvedEnt.displayName);
+          }
+          if (detachedLabels.length > 0) {
+            sceneStepLog.push(`[detach] ${detachedLabels.join(", ")}`);
+          }
+          syncSceneFacts(stmt.span, true);
+          checkStepLaws(stmt.span, beforeStep);
+          break;
+        }
+        case "DestroyStmt": {
+          const itemId = stmt.item.name;
+          const item = getOwn(currSnap.items, itemId);
+          if (!item) break;
+          if (item.destroyed) {
+            diagnostics.push({
+              code: "AlreadyDestroyedError",
+              severity: "error",
+              message: `Item '${itemId}' is already destroyed in scene "${scene.name}".`,
+              span: stmt.span,
+            });
+            break;
+          }
+          const resolvedActor = stmt.actor
+            ? resolveSceneActor(stmt.actor, stmt.span, "destroy")
+            : null;
+          if (stmt.actor && !resolvedActor) break;
+          if (resolvedActor) {
+            const rootOwner = resolveItemRootOwner(itemId, currSnap);
+            const itemLoc = resolveEffectiveItemLocation(itemId, currSnap);
+            const actorLoc = getOwn(currSnap.characters, resolvedActor.actorId)?.location ?? null;
+            if (rootOwner !== resolvedActor.actorId && (actorLoc === null || itemLoc !== actorLoc)) {
+              diagnostics.push({
+                code: "RemoteItemMutationError",
+                severity: "error",
+                message: `Actor '${resolvedActor.displayName}' (at '${actorLoc ?? "null"}') cannot destroy item '${itemId}' (at '${itemLoc ?? "null"}', owner='${rootOwner ?? "null"}') remotely in scene "${scene.name}".`,
+                span: stmt.span,
+                hint: "Move the actor to the item's location or transfer ownership before destroying it.",
+              });
+              break;
+            }
+          }
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : currSnap;
+          const beforeFactTruths = resolvedActor ? cloneRecord(currSnap.factTruths) : null;
+          const fromLoc = resolveEffectiveItemLocation(itemId, currSnap);
+          if (item.owner !== null) activeCharacterIds.add(item.owner);
+          // Release any directly contained items onto the destroyed container's effective location
+          sceneTouchedItems.add(itemId);
+          for (const [childId, child] of Object.entries(currSnap.items)) {
+            if (child.container === itemId) {
+              sceneTouchedItems.add(childId);
+              child.container = null;
+              child.location = fromLoc;
+              recordBlame(`items.${childId}.container`, stmt.span, sceneIdx);
+              recordBlame(`items.${childId}.location`, stmt.span, sceneIdx);
+              syncContainedItemLocations(childId, fromLoc, currSnap, stmt.span, sceneIdx, recordBlame);
+            }
+          }
+          item.destroyed = true;
+          item.owner = null;
+          item.container = null;
+          item.location = null;
+          recordBlame(`items.${itemId}.destroyed`, stmt.span, sceneIdx);
+          recordBlame(`items.${itemId}.owner`, stmt.span, sceneIdx);
+          recordBlame(`items.${itemId}.container`, stmt.span, sceneIdx);
+          recordBlame(`items.${itemId}.location`, stmt.span, sceneIdx);
+          const bySuffix = resolvedActor ? ` (by ${resolvedActor.displayName})` : "";
+          sceneStepLog.push(`[destroy] ${itemId}${bySuffix}`);
+          syncSceneFacts(stmt.span, true);
+          if (resolvedActor && beforeFactTruths) {
+            const actorState = getOwn(currSnap.characters, resolvedActor.actorId);
+            if (actorState && actorState.alive) {
+              let prevTruthSnapshot = beforeFactTruths;
+              for (let pass = 0; pass < 8; pass++) {
+                let learnedAny = false;
+                for (const factId of program.derivedFactOrder) {
+                  const prevT = getOwn(prevTruthSnapshot, factId);
+                  const nowT = getOwn(currSnap.factTruths, factId);
+                  if (nowT !== undefined && prevT !== nowT) {
+                    setOwn(actorState.knowledge, factId, nowT ? "Knows" : "KnowsFalse");
+                    sceneTouchedFacts.add(factId);
+                    recordBlame(`characters.${resolvedActor.actorId}.knowledge[${factId}]`, stmt.span, sceneIdx);
+                    learnedAny = true;
+                  }
+                }
+                if (!learnedAny) break;
+                prevTruthSnapshot = cloneRecord(currSnap.factTruths);
+                syncSceneFacts(stmt.span, true);
+              }
+            }
+          }
+          checkStepLaws(stmt.span, beforeStep);
+          break;
+        }
         case "ForgetStmt": {
           const resolvedActor = stmt.actor
             ? resolveSceneActor(stmt.actor, stmt.span, "action")
             : null;
           if (stmt.actor && !resolvedActor) break;
 
-          const beforeStep = hasOverriddenActiveStepLaws() ? cloneSnapshot(currSnap, scene.name) : currSnap;
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : currSnap;
           const forgottenChars: string[] = [];
           const exceptSet =
             stmt.facts.kind === "all"
@@ -3496,6 +4144,9 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             } else if (ch.path.startsWith("facts.")) {
               const m = /^facts\.([^.[]+)/.exec(ch.path);
               if (m) sceneTouchedFacts.add(m[1]!);
+            } else if (ch.path.startsWith("items.")) {
+              const m = /^items\.([^.[]+)/.exec(ch.path);
+              if (m) sceneTouchedItems.add(m[1]!);
             } else if (ch.path.includes(".knowledge[")) {
               const m = /\.knowledge\[([^\]]+)\]/.exec(ch.path);
               if (m) sceneTouchedFacts.add(m[1]!);
@@ -3589,7 +4240,9 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
                 ? ` (keeping knowledge of [${stmt.keepKnowledge.targets.map((t) => t.name).join(", ")}])`
                 : "";
           sceneStepLog.push(`[rewind] ${cp.label}${keptDesc}`);
-          checkStepLaws(stmt.span, beforeRewindSnap);
+          // Rewind restores an already-validated temporal anchor: validate state invariants
+          // on the restored snapshot without firing forward-transition `prev.*` step laws.
+          checkStepLaws(stmt.span, currSnap);
           break;
         }
         case "AllowStmt":
@@ -3620,7 +4273,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             break;
           }
           const beforeStep =
-            hasOverriddenActiveStepLaws() || (resolvedActor && sceneOverrides.has("NoTelepathicKnowledge"))
+            needsStepSnapshot() || (resolvedActor && sceneOverrides.has("NoTelepathicKnowledge"))
               ? cloneSnapshot(currSnap, scene.name)
               : currSnap;
           // Trava #4b: broadcasting by an Actor requires that the Actor knows the fact (unless already public)
@@ -3713,7 +4366,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
               });
               break;
             }
-            const hasStepLaws = hasOverriddenActiveStepLaws();
+            const hasStepLaws = needsStepSnapshot();
             const beforeStep = hasStepLaws ? cloneSnapshot(currSnap, scene.name) : currSnap;
             ch.persona = stmt.persona.name;
             recordBlame(`characters.${stmt.character.name}.persona`, stmt.span, sceneIdx);
@@ -3728,13 +4381,19 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           if (ch) {
             activeCharacterIds.add(stmt.character.name);
             // Unmasking works on BOTH living and deceased characters!
-            const hasStepLaws = hasOverriddenActiveStepLaws();
-            const beforeStep = hasStepLaws ? cloneSnapshot(currSnap, scene.name) : currSnap;
+            const prevPersona = ch.persona;
+            const beforeStep =
+              needsStepSnapshot() || prevPersona !== null
+                ? cloneSnapshot(currSnap, scene.name)
+                : currSnap;
             ch.persona = null;
             recordBlame(`characters.${stmt.character.name}.persona`, stmt.span, sceneIdx);
             sceneStepLog.push(`[unmask] ${stmt.character.name}`);
             syncSceneFacts(stmt.span, true);
             checkStepLaws(stmt.span, beforeStep);
+            if (prevPersona !== null) {
+              checkUnmaskLaws(stmt.character.name, stmt.span, beforeStep);
+            }
           }
           break;
         }
@@ -3834,6 +4493,85 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           }
           activeCharacterIds.add(speakerId);
 
+          let mediatedThrough: MediatedThroughInfo | undefined;
+          let deliveryLocation: string | null = state.location;
+          if (stmt.through) {
+            if (stmt.through.kind === "channel") {
+              mediatedThrough = {
+                kind: "channel",
+                id: stmt.through.value,
+                location: state.location,
+              };
+            } else {
+              const vId = stmt.through.target.name;
+              const vSym = program.symbols.get(vId);
+              if (vSym?.kind === "Character") {
+                const vState = getOwn(currSnap.characters, vId);
+                if (!vState || !vState.alive) {
+                  diagnostics.push({
+                    code: "DeadSpeakerError",
+                    severity: "error",
+                    message: `Dead character '${vId}' cannot serve as a dialogue vessel in scene "${scene.name}".`,
+                    span: stmt.through.span,
+                  });
+                  break;
+                }
+                if (vState.persona !== null) {
+                  diagnostics.push({
+                    code: "MaskedActorError",
+                    severity: "error",
+                    message: `Character '${vId}' is currently masked as persona '${vState.persona}' in scene "${scene.name}".`,
+                    span: stmt.through.span,
+                    hint: `Use persona '${vState.persona}' as the 'through' vessel while masked, or \`unmask ${vId}\` first.`,
+                  });
+                  break;
+                }
+                deliveryLocation = vState.location;
+                mediatedThrough = { kind: "character", id: vId, location: deliveryLocation };
+                activeCharacterIds.add(vId);
+              } else if (vSym?.kind === "Persona") {
+                const pMeta = getOwn(program.personas, vId);
+                if (!pMeta) break;
+                const ownerState = getOwn(currSnap.characters, pMeta.character);
+                if (!ownerState || !ownerState.alive) {
+                  diagnostics.push({
+                    code: "DeadSpeakerError",
+                    severity: "error",
+                    message: `Dead character '${pMeta.character}' (persona '${pMeta.id}') cannot serve as a dialogue vessel in scene "${scene.name}".`,
+                    span: stmt.through.span,
+                  });
+                  break;
+                }
+                if (ownerState.persona !== pMeta.id) {
+                  diagnostics.push({
+                    code: "InactivePersonaError",
+                    severity: "error",
+                    message: `Persona '${pMeta.id}' is not active for '${pMeta.character}' in scene "${scene.name}".`,
+                    span: stmt.through.span,
+                  });
+                  break;
+                }
+                deliveryLocation = ownerState.location;
+                mediatedThrough = { kind: "persona", id: pMeta.id, location: deliveryLocation };
+                activeCharacterIds.add(pMeta.character);
+              } else if (vSym?.kind === "Item") {
+                const it = getOwn(currSnap.items, vId);
+                if (it?.destroyed) {
+                  diagnostics.push({
+                    code: "DestroyedItemError",
+                    severity: "error",
+                    message: `Cannot speak through destroyed item '${vId}' in scene "${scene.name}".`,
+                    span: stmt.through.span,
+                  });
+                  break;
+                }
+                deliveryLocation = resolveEffectiveItemLocation(vId, currSnap);
+                mediatedThrough = { kind: "item", id: vId, location: deliveryLocation };
+                sceneTouchedItems.add(vId);
+              }
+            }
+          }
+
           const activePersona = state.persona ?? undefined;
           const activePersonaMeta = activePersona
             ? getOwn(program.personas, activePersona)
@@ -3845,10 +4583,10 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           const deceasedAtLocation: string[] = [];
           const audiencePerception: AudiencePerception[] = [];
 
-          if (state.location !== null) {
+          if (deliveryLocation !== null) {
             for (const [id, c] of Object.entries(currSnap.characters)) {
               if (!isEntityActiveAtScene(program, "characters", id, sceneIdx)) continue;
-              if (id === speakerId || c.location !== state.location) continue;
+              if (id === speakerId || c.location !== deliveryLocation) continue;
               const displayId = formatCharacterForObserver(
                 id,
                 c.persona,
@@ -3877,8 +4615,8 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           }
 
           const nearbyCharacters: string[] = [];
-          if (state.location !== null) {
-            const adjLocs = getOwn(program.locationAdjacency, state.location) ?? [];
+          if (deliveryLocation !== null) {
+            const adjLocs = getOwn(program.locationAdjacency, deliveryLocation) ?? [];
             if (adjLocs.length > 0) {
               for (const [id, c] of Object.entries(currSnap.characters)) {
                 if (!isEntityActiveAtScene(program, "characters", id, sceneIdx)) continue;
@@ -3899,9 +4637,9 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
 
           // Trava #3: strictly unidirectional monitors (observer sees monitored rooms, NEVER reverse)
           const monitoredCharacters: string[] = [];
-          if (state.location !== null) {
-            const adjLocs = getOwn(program.locationAdjacency, state.location) ?? [];
-            const monLocs = getOwn(program.locationMonitors, state.location) ?? [];
+          if (deliveryLocation !== null) {
+            const adjLocs = getOwn(program.locationAdjacency, deliveryLocation) ?? [];
+            const monLocs = getOwn(program.locationMonitors, deliveryLocation) ?? [];
             if (monLocs.length > 0) {
               for (const [id, c] of Object.entries(currSnap.characters)) {
                 if (!isEntityActiveAtScene(program, "characters", id, sceneIdx)) continue;
@@ -3925,11 +4663,12 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           const itemOwnership: Record<string, string | null> = {};
           const itemStates: Record<string, Record<string, RuntimeValue>> = {};
           for (const [itemId, it] of Object.entries(currSnap.items)) {
+            if (it.destroyed) continue;
             if (!isEntityActiveAtScene(program, "items", itemId, sceneIdx)) continue;
             const effectiveLoc = resolveEffectiveItemLocation(itemId, currSnap);
             const rootOwner = resolveItemRootOwner(itemId, currSnap);
             const isOwnedBySpeaker = rootOwner === speakerId;
-            const isCoLocated = state.location !== null && effectiveLoc === state.location;
+            const isCoLocated = deliveryLocation !== null && effectiveLoc === deliveryLocation;
             if (!isOwnedBySpeaker && !isCoLocated) {
               continue;
             }
@@ -3969,12 +4708,6 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             if (otherPersona) {
               const pMeta = getOwn(program.personas, otherPersona);
               if (pMeta) speakerTier1.add(pMeta.secret);
-            }
-          }
-          for (const itemId of Object.keys(itemOwnership)) {
-            const iMeta = getOwn(program.itemMeta, itemId);
-            if (iMeta && typeof iMeta.secret === "string") {
-              speakerTier1.add(iMeta.secret);
             }
           }
 
@@ -4035,6 +4768,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
               ? { activePersonaBio: activePersonaMeta.bio }
               : {}),
             ...(spokenAs !== undefined ? { spokenAs } : {}),
+            ...(mediatedThrough !== undefined ? { mediatedThrough } : {}),
             ...(audiencePerception.length > 0 ? { audiencePerception } : {}),
             presentCharacters,
             nearbyCharacters,
@@ -4044,6 +4778,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             worldState,
             itemOwnership,
             itemStates,
+            itemsAtLine: cloneSnapshot(currSnap, scene.name).items,
             sceneDialogueHistory: maskedHistory,
             ...(maskedSceneEvents ? { sceneEvents: maskedSceneEvents } : {}),
             text: stmt.text,
@@ -4066,8 +4801,9 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             personaId: activePersona ?? null,
             text: stmt.text,
           });
+          const throughSuffix = mediatedThrough ? ` (through ${mediatedThrough.id})` : "";
           sceneStepLog.push(
-            `[dialogue] ${activePersona ?? speakerId}: ${JSON.stringify(stmt.text)}`,
+            `[dialogue] ${activePersona ?? speakerId}${throughSuffix}: ${JSON.stringify(stmt.text)}`,
           );
           break;
         }
@@ -4137,6 +4873,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             hint: `Axioms are irrevocable and cannot be overridden. Fix the state transition in "${scene.name}".`,
           });
         } else {
+          if (unmaskViolatedLaws.has(law.id)) continue;
           const ov = sceneOverrides.get(law.id);
           if (!ov) {
             diagnostics.push({
@@ -4169,7 +4906,8 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     // Finalize pending dialogue audit items using short-window override visibility + optional deterministic relevance scoping.
     const totalFactsInProg = Object.keys(program.facts).length;
     const totalWorldInProg = Object.keys(currSnap.world).length;
-    const useScopedDialogue = shouldScopeAudit(totalFactsInProg, totalWorldInProg);
+    const totalItemsInProg = Object.keys(currSnap.items).length;
+    const useScopedDialogue = shouldScopeAudit(totalFactsInProg, totalWorldInProg, totalItemsInProg);
     const activeFactIdsForScene = program.entityActiveFromScene
       ? new Set(
           Object.keys(program.facts).filter((id) =>
@@ -4207,12 +4945,31 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
       let scopedFacts: { id: string; truth: boolean; description: string }[];
       let scopedWorldState: Record<string, RuntimeValue>;
       let scopedSpeakerKnowledge: Record<string, EpistemicState>;
+      let scopedItemOwnership: Record<string, string | null>;
+      let scopedItemStates: Record<string, Record<string, RuntimeValue>>;
 
       if (useScopedDialogue) {
+        const candidateItemIds = Object.keys(draft.itemOwnership);
+        const overrideItemRefs = collectOverrideItemRefs(recentOverrides);
+        const prelimItems = selectRelevantItems({
+          candidateItemIds,
+          itemMeta: program.itemMeta,
+          sceneTouchedItems,
+          extraTier1Items: overrideItemRefs,
+          narrativeTexts,
+          itemsSnapshot: draft.itemsAtLine,
+        });
+        const effectiveTier1 = new Set<string>(draft.tier1FactIds);
+        for (const itemId of prelimItems) {
+          const iMeta = getOwn(program.itemMeta, itemId);
+          if (iMeta && typeof iMeta.secret === "string") {
+            effectiveTier1.add(iMeta.secret);
+          }
+        }
         const sceneEntities = new Set<string>([
           draft.meta.id,
           ...draft.presentRawIds,
-          ...Object.keys(draft.itemOwnership),
+          ...prelimItems,
         ]);
         if (draft.speakerStateSnapshot.location) {
           sceneEntities.add(draft.speakerStateSnapshot.location);
@@ -4221,7 +4978,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         scopedFacts = selectRelevantFacts({
           facts: program.facts,
           factTruths: draft.factTruthsAtLine,
-          tier1Ids: draft.tier1FactIds,
+          tier1Ids: effectiveTier1,
           narrativeTexts,
           contextCharIds: [draft.meta.id, ...draft.presentRawIds],
           characters: draft.charactersAtLine,
@@ -4231,6 +4988,24 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           ...(activeFactIdsForScene ? { allowedFactIds: activeFactIdsForScene } : {}),
           maxFacts: maxAuditFacts,
         });
+        const finalItems = selectRelevantItems({
+          candidateItemIds,
+          itemMeta: program.itemMeta,
+          sceneTouchedItems,
+          extraTier1Items: overrideItemRefs,
+          includedFacts: scopedFacts,
+          facts: program.facts,
+          predicates: program.predicates,
+          narrativeTexts,
+          itemsSnapshot: draft.itemsAtLine,
+        });
+        scopedItemOwnership = {};
+        scopedItemStates = {};
+        for (const itemId of finalItems) {
+          setOwn(scopedItemOwnership, itemId, getOwn(draft.itemOwnership, itemId) ?? null);
+          const st = getOwn(draft.itemStates, itemId);
+          if (st) setOwn(scopedItemStates, itemId, st);
+        }
         scopedWorldState = selectRelevantWorldVars({
           world: draft.worldState,
           changedVars: sceneChangedWorldVars,
@@ -4250,6 +5025,8 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         scopedFacts = summarizeFacts(program.facts, draft.factTruthsAtLine, activeFactIdsForScene);
         scopedWorldState = draft.worldState;
         scopedSpeakerKnowledge = draft.speakerKnowledgeFull;
+        scopedItemOwnership = draft.itemOwnership;
+        scopedItemStates = draft.itemStates;
       }
 
       const relevantFacts = scopedFacts.map((f) => ({
@@ -4261,7 +5038,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         knowledge: scopedSpeakerKnowledge,
       };
 
-      const hasDraftItemStates = Object.keys(draft.itemStates).length > 0;
+      const hasDraftItemStates = Object.keys(scopedItemStates).length > 0;
       const dlgId = computeAuditItemId(
         "dialogue",
         {
@@ -4272,6 +5049,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           ...(draft.activePersonaName !== undefined ? { activePersonaName: draft.activePersonaName } : {}),
           ...(draft.activePersonaBio !== undefined ? { activePersonaBio: draft.activePersonaBio } : {}),
           ...(draft.spokenAs !== undefined ? { spokenAs: draft.spokenAs } : {}),
+          ...(draft.mediatedThrough !== undefined ? { mediatedThrough: draft.mediatedThrough } : {}),
           ...(draft.audiencePerception !== undefined
             ? { audiencePerception: draft.audiencePerception }
             : {}),
@@ -4284,8 +5062,8 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             : {}),
           deceasedAtLocation: draft.deceasedAtLocation,
           worldState: scopedWorldState,
-          itemOwnership: draft.itemOwnership,
-          ...(hasDraftItemStates ? { itemStates: draft.itemStates } : {}),
+          itemOwnership: scopedItemOwnership,
+          ...(hasDraftItemStates ? { itemStates: scopedItemStates } : {}),
           sceneDialogueHistory: draft.sceneDialogueHistory,
           ...(draft.sceneEvents ? { sceneEvents: draft.sceneEvents } : {}),
           recentOverrides,
@@ -4306,6 +5084,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         ...(draft.activePersonaName !== undefined ? { activePersonaName: draft.activePersonaName } : {}),
         ...(draft.activePersonaBio !== undefined ? { activePersonaBio: draft.activePersonaBio } : {}),
         ...(draft.spokenAs !== undefined ? { spokenAs: draft.spokenAs } : {}),
+        ...(draft.mediatedThrough !== undefined ? { mediatedThrough: draft.mediatedThrough } : {}),
         ...(draft.audiencePerception !== undefined
           ? { audiencePerception: draft.audiencePerception }
           : {}),
@@ -4318,8 +5097,8 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           : {}),
         deceasedAtLocation: draft.deceasedAtLocation,
         worldState: scopedWorldState,
-        itemOwnership: draft.itemOwnership,
-        ...(hasDraftItemStates ? { itemStates: draft.itemStates } : {}),
+        itemOwnership: scopedItemOwnership,
+        ...(hasDraftItemStates ? { itemStates: scopedItemStates } : {}),
         sceneDialogueHistory: draft.sceneDialogueHistory,
         ...(draft.sceneEvents ? { sceneEvents: draft.sceneEvents } : {}),
         recentOverrides,
@@ -4336,6 +5115,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           ...(draft.activePersonaName !== undefined ? { activePersonaName: draft.activePersonaName } : {}),
           ...(draft.activePersonaBio !== undefined ? { activePersonaBio: draft.activePersonaBio } : {}),
           ...(draft.spokenAs !== undefined ? { spokenAs: draft.spokenAs } : {}),
+          ...(draft.mediatedThrough !== undefined ? { mediatedThrough: draft.mediatedThrough } : {}),
           ...(draft.audiencePerception !== undefined
             ? { audiencePerception: draft.audiencePerception }
             : {}),
@@ -4348,8 +5128,8 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             : {}),
           deceasedAtLocation: draft.deceasedAtLocation,
           worldState: scopedWorldState,
-          itemOwnership: draft.itemOwnership,
-          ...(hasDraftItemStates ? { itemStates: draft.itemStates } : {}),
+          itemOwnership: scopedItemOwnership,
+          ...(hasDraftItemStates ? { itemStates: scopedItemStates } : {}),
           sceneDialogueHistory: draft.sceneDialogueHistory,
           ...(draft.sceneEvents ? { sceneEvents: draft.sceneEvents } : {}),
           recentOverrides,
@@ -4406,7 +5186,8 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         const cNow = getOwn(currSnap.characters, charId);
         if (!meta || !cNow) continue;
         const accessibleItems: string[] = [];
-        for (const [itemId] of Object.entries(currSnap.items)) {
+        for (const [itemId, it] of Object.entries(currSnap.items)) {
+          if (it.destroyed) continue;
           if (!isEntityActiveAtScene(program, "items", itemId, sceneIdx)) continue;
           const effLoc = resolveEffectiveItemLocation(itemId, currSnap);
           const rootOwner = resolveItemRootOwner(itemId, currSnap);
@@ -4451,6 +5232,25 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
       ].map((rec) => rec.summary);
       let sceneLiveFacts: { id: string; truth: boolean; description: string }[];
       if (useScopedDialogue) {
+        const sceneNarrativeTexts = [
+          scene.name,
+          ...dialogueSummary.map((d) => d.text),
+          ...sceneActions.map((a) => a.text),
+          ...sceneAllows.map((a) => a.reason),
+          ...sceneRecentOverrides.map((o) => o.reason),
+          ...participants.flatMap((p) => [p.bio, p.activePersonaBio ?? "", p.arc ?? "", p.goal ?? ""]),
+        ];
+        const candidateSceneItems = [...new Set(participants.flatMap((p) => p.items))];
+        const overrideItemRefs = collectOverrideItemRefs(sceneRecentOverrides);
+        const prelimSceneItems = selectRelevantItems({
+          candidateItemIds: candidateSceneItems,
+          itemMeta: program.itemMeta,
+          sceneTouchedItems,
+          extraTier1Items: overrideItemRefs,
+          narrativeTexts: sceneNarrativeTexts,
+          itemsSnapshot: currSnap.items,
+        });
+
         const tier1 = new Set<string>(sceneTouchedFacts);
         for (const ch of sceneStateDiff) {
           const fm = /^facts\.([^.[]+)/.exec(ch.path);
@@ -4464,6 +5264,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
             if (pMeta) tier1.add(pMeta.secret);
           }
           for (const itId of p.items) {
+            if (!prelimSceneItems.has(itId)) continue;
             const iMeta = getOwn(program.itemMeta, itId);
             if (iMeta && typeof iMeta.secret === "string") tier1.add(iMeta.secret);
           }
@@ -4472,20 +5273,15 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         for (const p of participants) {
           if (p.location) sceneEntities.add(p.location);
           if (p.activePersona) sceneEntities.add(p.activePersona);
-          for (const itId of p.items) sceneEntities.add(itId);
+          for (const itId of p.items) {
+            if (prelimSceneItems.has(itId)) sceneEntities.add(itId);
+          }
         }
         sceneLiveFacts = selectRelevantFacts({
           facts: program.facts,
           factTruths: currSnap.factTruths,
           tier1Ids: tier1,
-          narrativeTexts: [
-            scene.name,
-            ...dialogueSummary.map((d) => d.text),
-            ...sceneActions.map((a) => a.text),
-            ...sceneAllows.map((a) => a.reason),
-            ...sceneRecentOverrides.map((o) => o.reason),
-            ...participants.flatMap((p) => [p.bio, p.activePersonaBio ?? "", p.arc ?? "", p.goal ?? ""]),
-          ],
+          narrativeTexts: sceneNarrativeTexts,
           contextCharIds: participants.map((p) => p.id),
           characters: currSnap.characters,
           sceneEntityIds: sceneEntities,
@@ -4494,6 +5290,28 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           ...(activeFactIdsForScene ? { allowedFactIds: activeFactIdsForScene } : {}),
           maxFacts: maxAuditFacts,
         });
+        const finalSceneItems = selectRelevantItems({
+          candidateItemIds: candidateSceneItems,
+          itemMeta: program.itemMeta,
+          sceneTouchedItems,
+          extraTier1Items: overrideItemRefs,
+          includedFacts: sceneLiveFacts,
+          facts: program.facts,
+          predicates: program.predicates,
+          narrativeTexts: sceneNarrativeTexts,
+          itemsSnapshot: currSnap.items,
+        });
+        for (const p of participants) {
+          p.items = p.items.filter((itId) => finalSceneItems.has(itId));
+        }
+        // Filter out passive item-location rides (e.g. moving Hero drags 20 untouched gadgets) so
+        // adding/destroying an unrelated gadget in ep01 does not invalidate ep02 scene hashes.
+        const prunedStateDiff = sceneStateDiff.filter((ch) => {
+          const m = /^items\.([^.[]+)\.location$/.exec(ch.path);
+          return !m || finalSceneItems.has(m[1]!);
+        });
+        sceneStateDiff.length = 0;
+        sceneStateDiff.push(...prunedStateDiff);
         // Keep arrival priorKnowledge aligned with scoped relevantFacts so citations never fail auditCage
         const allowedSceneFactIds = new Set(sceneLiveFacts.map((f) => f.id));
         for (const arr of arrivals) {
@@ -4949,7 +5767,11 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
               );
               const totalFactsCount = Object.keys(program.facts).length;
               const totalWorldCount = Object.keys(afterCopy.world).length;
-              const useScoped = shouldScopeAudit(totalFactsCount, totalWorldCount);
+              const useScoped = shouldScopeAudit(
+        totalFactsCount,
+        totalWorldCount,
+        Object.keys(afterCopy.items).length,
+      );
               const activeFactIds = program.entityActiveFromScene
                 ? new Set(
                     Object.keys(program.facts).filter((id) =>
@@ -5251,6 +6073,43 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
   const lastMainSnap = mainSnapshots[mainSnapshots.length - 1] ?? initSnap;
   const lastMainSceneIdx =
     mainSceneEntries.length > 0 ? mainSceneEntries[mainSceneEntries.length - 1]!.sceneIdx : -1;
+
+  // End-of-episode hygiene check for ephemeral locations
+  const ephemeralLocationList = [...program.ephemeralLocations].sort();
+  if (ephemeralLocationList.length > 0) {
+    const endSpan =
+      lastMainSceneIdx >= 0 ? program.scenes[lastMainSceneIdx]!.nameSpan : cpSyntheticSpan;
+    const ephSeverity = finale || strict ? "error" : "warning";
+    for (const [charId, ch] of Object.entries(lastMainSnap.characters)) {
+      if (ch.location !== null && program.ephemeralLocations.has(ch.location)) {
+        diagnostics.push({
+          code: "EphemeralLocationOccupiedWarning",
+          severity: ephSeverity,
+          message: `Character '${charId}' remained in ephemeral location '${ch.location}' at the end of the episode.`,
+          span: endSpan,
+          hint: `Move '${charId}' out of '${ch.location}' before the episode ends (or keep the location non-ephemeral if persistent).`,
+        });
+      }
+    }
+    for (const [itemId, it] of Object.entries(lastMainSnap.items)) {
+      if (
+        !it.destroyed &&
+        it.owner === null &&
+        it.container === null &&
+        it.location !== null &&
+        program.ephemeralLocations.has(it.location)
+      ) {
+        diagnostics.push({
+          code: "EphemeralLocationOccupiedWarning",
+          severity: ephSeverity,
+          message: `Item '${itemId}' remained in ephemeral location '${it.location}' at the end of the episode.`,
+          span: endSpan,
+          hint: `Transfer or move '${itemId}' out of '${it.location}' (or 'destroy ${itemId}') before the episode ends.`,
+        });
+      }
+    }
+  }
+
   const finalState: KanonStateCheckpoint = {
     schemaVersion: STATE_CHECKPOINT_SCHEMA_VERSION,
     sourceFile: program.file,
@@ -5266,6 +6125,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     vacuityFired: finalVacuityFired,
     openSeriesObligations: [...openSeriesObligationsMap.values()],
     activeCheckpoints: serializedCheckpoints,
+    ...(ephemeralLocationList.length > 0 ? { ephemeralLocations: ephemeralLocationList } : {}),
   };
 
   return {

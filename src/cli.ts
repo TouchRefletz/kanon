@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { setMaxListeners } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -15,6 +16,7 @@ import {
 } from "./adapters/gemini.js";
 import {
   DEFAULT_DECISIONS_MODEL,
+  type DecisionsRequest,
   GeminiDecisionsProvider,
 } from "./adapters/geminiDecisions.js";
 import { parseApiKeys } from "./adapters/keyPool.js";
@@ -26,18 +28,30 @@ import {
   writeLockfileToDisk,
 } from "./audit/lockfileFs.js";
 import {
+  readVerifySourceCacheFromDisk,
+  resolveVerifySourceCachePath,
+  writeVerifySourceCacheToDisk,
+} from "./audit/verifySourceCacheFs.js";
+import {
   type AuditPayload,
   type AuditProvider,
   type AuditRunReport,
   AuditRunner,
+  buildVerifySourceDecisionsRequest,
   compileKanon,
   dismissAuditItem,
+  exportToFountain,
   finalizeAuditPayload,
+  finalizeVerifySourceSummary,
   formatDiagnosticAnsi,
   formatStateMarkdown,
+  formatVerifySourceReportText,
   LockfileError,
   pruneLockfile,
+  runVerifySourceLayer1,
+  scoreVerifySourceDecisionsResponse,
   serializeStateCheckpoint,
+  VERIFY_SOURCE_PROMPT_VERSION,
 } from "./core/compiler.js";
 import { tokenize } from "./core/lexer.js";
 import type { KanonLockfile } from "./core/lockfile.js";
@@ -50,7 +64,7 @@ import {
 import { createFsModuleResolver } from "./fs/moduleResolverFs.js";
 import { readStateCheckpointFromDisk } from "./fs/stateFs.js";
 
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 
 const ANSI = {
   reset: "\x1b[0m",
@@ -70,17 +84,20 @@ function printHelp(): void {
   console.log(`Kanon v${VERSION} — Narrative continuity verification language (.kn)
 
 Usage:
-  kanon check <file.kn | dir> [--json] [--no-color] [--finale] [--from-state <path>] [--audit-scope <mode>]
+  kanon check <file.kn | dir> [--json] [--no-color] [--finale] [--strict] [--from-state <path>] [--audit-scope <mode>]
   kanon state <file.kn> [--format md|json] [--out <path>] [--chars <a,b>] [--locations <x,y>] [--compact] [--from-state <path>] [--finale] [--no-color]
+  kanon export <file.kn> [--format fountain] [--out <path>] [--title <text>] [--include-notes] [--from-state <path>] [--finale] [--strict] [--no-color]
   kanon audit <file.kn> [options]
   kanon report <dir> [--format md|json] [--json] [--out <path>] [--top <N>] [--lock-mode <mode>] [--audit-scope <mode>] [--max-facts <n>]
   kanon dismiss <file.kn> <item-id> --reason "<text>" [--lock <path>] [--lock-mode <mode>] [--from-state <path>] [--finale] [--audit-scope <mode>] [--max-facts <n>]
+  kanon verify-source <file.kn> --source <roteiro.md|roteiro.fountain> [options]
   kanon --help
   kanon --version
 
 Commands:
   check    Lex, parse, type-check, and execute scenes deterministically (accepts a file or directory).
   state    Export compiled canon state as a Markdown writer dossier (default) or kanon.state.v1 JSON checkpoint.
+  export   Export compiled episode scenes deterministically to Fountain (.fountain) screenplay format (0 tokens).
   audit    Build the semantic audit payload and run Gemini Decisions auditing (default, 0 output tokens).
            Reads GEMINI_API_KEYS (comma-separated pool) with fallback to GEMINI_API_KEY.
            Options:
@@ -103,8 +120,26 @@ Commands:
              --only-overrides         Audit only override items
              --only-scenes            Audit only scene-level items
              --scene <name>           Audit only items from the named scene
-  report   Aggregate hard checks, overrides, audit verdicts, category rankings, and worst inconsistencies across a directory.
-  dismiss  Record a human dismissal locked strictly to an audit item hash in the lockfile.
+  report        Aggregate hard checks, overrides, audit verdicts, category rankings, and worst inconsistencies across a directory.
+  dismiss       Record a human dismissal locked strictly to an audit item hash in the lockfile.
+  verify-source Validate scene-by-scene fidelity against a .md/.fountain source (Layer 1 deterministic + Layer 2 Decisions API).
+                Options:
+                  --source <path>              Source screenplay/transcript (.md or .fountain)
+                  --source-format md|fountain  Override format auto-detection
+                  --deterministic-only         Run Layer 1 only (0 tokens, offline)
+                  --dry-run                    Run Layer 1 and emit Layer 2 Decisions requests offline
+                  --strict                     Promote MissingSourceAnchor/UncoveredSourceCharacter/EphemeralLocationOccupied to errors
+                  --strict-dialogue-coverage   Warn on individual omitted source dialogue lines
+                  --scene <name>               Verify only the named scene
+                  --model <name>               Decisions model (default: ${DEFAULT_DECISIONS_MODEL})
+                  --cache <path>               Explicit path to .verify-source.lock
+                  --refresh                    Ignore cached Layer 2 results
+                  --concurrency <n>            Max parallel Layer 2 requests, 1..20 (default: 2)
+                  --tpm <n> / --rpm <n>        Rate limits per API key
+                  --from-state <path>          Resume from a serialized kanon.state.v1 JSON checkpoint
+                  --json                       Machine-readable JSON output
+                  --out <path>                 Write output to file
+                  --no-color                   Disable ANSI colors
 `);
 }
 
@@ -444,9 +479,11 @@ async function main(): Promise<number> {
   if (
     command !== "check" &&
     command !== "state" &&
+    command !== "export" &&
     command !== "audit" &&
     command !== "report" &&
-    command !== "dismiss"
+    command !== "dismiss" &&
+    command !== "verify-source"
   ) {
     console.error(`error: unknown command '${command}'. Run 'kanon --help' for usage.`);
     return 1;
@@ -465,6 +502,7 @@ async function main(): Promise<number> {
     let lockMode: LockfileMode = "auto";
     let fromStatePath: string | undefined;
     let finaleFlag = false;
+  let strictFlag = false;
     let auditScope: "auto" | "scoped" | "full" = "auto";
     let maxFacts: number | undefined;
     const positional: string[] = [];
@@ -702,6 +740,454 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  if (command === "export") {
+    const normRest = normalizeFlagArgs(
+      rest,
+      new Set(["--format", "--out", "--title", "--from-state"]),
+    );
+    let format = "fountain";
+    let outPath: string | undefined;
+    let title: string | undefined;
+    let includeNotes = false;
+    let fromStatePath: string | undefined;
+    let finale = false;
+    let strict = false;
+    let noColorFlag = envNoColor;
+    const positional: string[] = [];
+
+    for (let i = 0; i < normRest.length; i++) {
+      const arg = normRest[i]!;
+      if (arg === "--format") {
+        const val = normRest[i + 1];
+        if (!val || val !== "fountain") {
+          console.error("error: '--format' for 'export' must be 'fountain'.");
+          return 1;
+        }
+        format = val;
+        i += 1;
+      } else if (arg === "--out") {
+        outPath = normRest[i + 1];
+        if (!outPath || outPath.startsWith("-")) {
+          console.error("error: missing value for '--out'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--title") {
+        title = normRest[i + 1];
+        if (title === undefined || title.startsWith("-")) {
+          console.error("error: missing value for '--title'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--include-notes") {
+        includeNotes = true;
+      } else if (arg === "--from-state") {
+        fromStatePath = normRest[i + 1];
+        if (!fromStatePath || fromStatePath.startsWith("-")) {
+          console.error("error: missing value for '--from-state'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--finale") {
+        finale = true;
+      } else if (arg === "--strict") {
+        strict = true;
+      } else if (arg === "--no-color") {
+        noColorFlag = true;
+      } else if (arg.startsWith("-")) {
+        console.error(`error: unknown option '${arg}' for 'export'. Run 'kanon --help' for usage.`);
+        return 1;
+      } else {
+        positional.push(arg);
+      }
+    }
+
+    const filePath = positional[0];
+    if (!filePath || positional.length > 1) {
+      console.error("error: usage: kanon export <file.kn> [--format fountain] [--out <path>] [--title <text>] [--include-notes]");
+      return 1;
+    }
+
+    const loaded = readScript(filePath);
+    if (!loaded) return 1;
+
+    let initialState;
+    if (fromStatePath) {
+      try {
+        initialState = readStateCheckpointFromDisk(fromStatePath);
+      } catch (err) {
+        console.error(`error: failed to load checkpoint '${fromStatePath}': ${err instanceof Error ? err.message : String(err)}`);
+        return 1;
+      }
+    }
+
+    const result = compileKanon(loaded.source, loaded.displayPath, {
+      resolver: createFsModuleResolver(),
+      finale,
+      strict,
+      ...(initialState ? { initialState } : {}),
+    });
+
+    if (!result.ok || !result.checked) {
+      for (const diag of result.diagnostics) {
+        if (diag.severity === "error") {
+          console.error(formatDiagnosticAnsi(diag, result.sourcesByFile, !noColorFlag && Boolean(process.stderr.isTTY)));
+        }
+      }
+      console.error(`error: cannot export '${filePath}' as ${format} due to ${result.summary.errors} hard error(s).`);
+      return 1;
+    }
+
+    const exported = exportToFountain(result, {
+      ...(title !== undefined ? { title } : {}),
+      includeNotes,
+      version: VERSION,
+    });
+    writeTextOutput(exported.text, outPath);
+    return 0;
+  }
+
+  if (command === "verify-source") {
+    const normRest = normalizeFlagArgs(
+      rest,
+      new Set([
+        "--source",
+        "--source-format",
+        "--scene",
+        "--model",
+        "--cache",
+        "--concurrency",
+        "--tpm",
+        "--rpm",
+        "--from-state",
+        "--out",
+      ]),
+    );
+    let sourcePath: string | undefined;
+    let sourceFormat: "markdown" | "fountain" | undefined;
+    let deterministicOnly = false;
+    let dryRun = false;
+    let strict = false;
+    let strictDialogueCoverage = false;
+    let sceneFilter: string | undefined;
+    let modelName = DEFAULT_DECISIONS_MODEL;
+    let explicitCache: string | undefined;
+    let refresh = false;
+    let concurrency = 2;
+    let tpmLimit: number | undefined;
+    let rpmLimit: number | undefined;
+    let fromStatePath: string | undefined;
+    let outPath: string | undefined;
+    let jsonFlag = false;
+    let noColorFlag = envNoColor;
+    const positional: string[] = [];
+
+    for (let i = 0; i < normRest.length; i++) {
+      const arg = normRest[i]!;
+      if (arg === "--source") {
+        sourcePath = normRest[i + 1];
+        if (!sourcePath || sourcePath.startsWith("-")) {
+          console.error("error: missing value for '--source'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--source-format") {
+        const v = normRest[i + 1];
+        if (v === "md" || v === "markdown") sourceFormat = "markdown";
+        else if (v === "fountain") sourceFormat = "fountain";
+        else {
+          console.error("error: '--source-format' must be 'md' or 'fountain'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--deterministic-only" || arg === "--no-ai") {
+        deterministicOnly = true;
+      } else if (arg === "--dry-run") {
+        dryRun = true;
+      } else if (arg === "--strict") {
+        strict = true;
+      } else if (arg === "--strict-dialogue-coverage") {
+        strictDialogueCoverage = true;
+      } else if (arg === "--refresh") {
+        refresh = true;
+      } else if (arg === "--json") {
+        jsonFlag = true;
+      } else if (arg === "--no-color") {
+        noColorFlag = true;
+      } else if (arg === "--scene") {
+        sceneFilter = normRest[i + 1];
+        if (!sceneFilter || sceneFilter.startsWith("-")) {
+          console.error("error: missing value for '--scene'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--model") {
+        const v = normRest[i + 1];
+        if (!v || v.startsWith("-")) {
+          console.error("error: missing value for '--model'.");
+          return 1;
+        }
+        modelName = v;
+        i += 1;
+      } else if (arg === "--cache") {
+        explicitCache = normRest[i + 1];
+        if (!explicitCache || explicitCache.startsWith("-")) {
+          console.error("error: missing value for '--cache'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--out") {
+        outPath = normRest[i + 1];
+        if (!outPath || outPath.startsWith("-")) {
+          console.error("error: missing value for '--out'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--from-state") {
+        fromStatePath = normRest[i + 1];
+        if (!fromStatePath || fromStatePath.startsWith("-")) {
+          console.error("error: missing value for '--from-state'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--concurrency") {
+        const parsed = parseStrictPositiveInt(normRest[i + 1]);
+        if (parsed === null || parsed > 20) {
+          console.error("error: '--concurrency' must be an integer between 1 and 20.");
+          return 1;
+        }
+        concurrency = parsed;
+        i += 1;
+      } else if (arg === "--tpm") {
+        const parsed = parseStrictPositiveInt(normRest[i + 1]);
+        if (parsed === null) {
+          console.error("error: '--tpm' must be a positive integer.");
+          return 1;
+        }
+        tpmLimit = parsed;
+        i += 1;
+      } else if (arg === "--rpm") {
+        const parsed = parseStrictPositiveInt(normRest[i + 1]);
+        if (parsed === null) {
+          console.error("error: '--rpm' must be a positive integer.");
+          return 1;
+        }
+        rpmLimit = parsed;
+        i += 1;
+      } else if (arg.startsWith("-")) {
+        console.error(`error: unknown option '${arg}' for 'verify-source'. Run 'kanon --help' for usage.`);
+        return 1;
+      } else {
+        positional.push(arg);
+      }
+    }
+
+    const filePath = positional[0];
+    if (!filePath || positional.length > 1) {
+      console.error("error: usage: kanon verify-source <file.kn> --source <roteiro.md|roteiro.fountain>");
+      return 1;
+    }
+    if (!sourcePath) {
+      console.error("error: missing required '--source <path>' option for 'verify-source'.");
+      return 1;
+    }
+
+    const loaded = readScript(filePath);
+    if (!loaded) return 1;
+    const loadedSource = readScript(sourcePath);
+    if (!loadedSource) return 1;
+
+    let initialState;
+    if (fromStatePath) {
+      try {
+        initialState = readStateCheckpointFromDisk(fromStatePath);
+      } catch (err) {
+        console.error(`error: failed to load checkpoint '${fromStatePath}': ${err instanceof Error ? err.message : String(err)}`);
+        return 1;
+      }
+    }
+
+    const compileResult = compileKanon(loaded.source, loaded.displayPath, {
+      resolver: createFsModuleResolver(),
+      ...(initialState ? { initialState } : {}),
+    });
+    if (!compileResult.ok || !compileResult.checked) {
+      for (const diag of compileResult.diagnostics) {
+        if (diag.severity === "error") {
+          console.error(
+            formatDiagnosticAnsi(
+              diag,
+              compileResult.sourcesByFile,
+              !noColorFlag && Boolean(process.stderr.isTTY),
+            ),
+          );
+        }
+      }
+      console.error(
+        `error: cannot verify-source for '${filePath}' due to ${compileResult.summary.errors} hard compiler error(s).`,
+      );
+      return 1;
+    }
+
+    if (sceneFilter !== undefined) {
+      const validScenes = compileResult.checked.scenes
+        .slice(compileResult.targetStartSceneIndex)
+        .map((s) => s.name);
+      if (!validScenes.includes(sceneFilter)) {
+        console.error(
+          `error: unknown scene '${sceneFilter}' in '${filePath}'.\nAvailable scenes: ${validScenes.join(", ")}`,
+        );
+        return 1;
+      }
+    }
+
+    const l1 = runVerifySourceLayer1(
+      compileResult,
+      loadedSource.source,
+      loadedSource.displayPath,
+      {
+        ...(sourceFormat ? { format: sourceFormat } : {}),
+        strict,
+        strictDialogueCoverage,
+        ...(sceneFilter ? { sceneFilter } : {}),
+      },
+    );
+    const report = l1.report;
+
+    if (dryRun) {
+      for (const sc of report.scenes) {
+        const meta = l1.sceneInputs.get(sc.scene);
+        if (!meta) continue;
+        sc.dryRunRequest = buildVerifySourceDecisionsRequest({
+          scene: sc.scene,
+          sourceRange: meta.sourceRange,
+          sourceSlice: meta.sourceSlice,
+          knSceneSlice: meta.knSceneSlice,
+          aliasesSummary: l1.aliasesSummary,
+          hasJustifications: meta.hasJustifications,
+          model: modelName,
+        });
+      }
+    } else if (!deterministicOnly) {
+      const apiKeys = parseApiKeys(
+        process.env["GEMINI_API_KEYS"],
+        process.env["GEMINI_API_KEY"],
+      );
+      if (apiKeys.length === 0) {
+        console.error(
+          "error: GEMINI_API_KEYS / GEMINI_API_KEY is not set.\n" +
+            "Set it to run Layer 2 semantic verification, or pass '--deterministic-only' / '--dry-run' to run offline.",
+        );
+        return 1;
+      }
+
+      const cachePath = resolveVerifySourceCachePath(filePath, explicitCache);
+      let cache;
+      try {
+        cache = readVerifySourceCacheFromDisk(cachePath);
+      } catch (err) {
+        console.error(`error: failed to read cache '${cachePath}': ${err instanceof Error ? err.message : String(err)}`);
+        return 1;
+      }
+
+      const provider = new GeminiDecisionsProvider({
+        apiKeys,
+        model: modelName,
+        ...(tpmLimit !== undefined ? { tpmLimit } : {}),
+        ...(rpmLimit !== undefined ? { rpmLimit } : {}),
+      });
+
+      const anchoredList = report.scenes.filter((s) => l1.sceneInputs.has(s.scene));
+      let nextIdx = 0;
+      let cacheWriteQueue: Promise<void> = Promise.resolve();
+      const workerCount = Math.min(concurrency, Math.max(1, anchoredList.length));
+
+      const runWorker = async (): Promise<void> => {
+        while (true) {
+          const idx = nextIdx;
+          if (idx >= anchoredList.length) break;
+          nextIdx += 1;
+          const sc = anchoredList[idx]!;
+          const meta = l1.sceneInputs.get(sc.scene)!;
+
+          if (!refresh) {
+            const cached = cache.entries[meta.cacheId];
+            if (
+              cached &&
+              cached.promptVersion === VERIFY_SOURCE_PROMPT_VERSION &&
+              cached.model === modelName
+            ) {
+              sc.layer2 = { ...cached.result, fromCache: true };
+              report.summary.layer2CacheHits += 1;
+              if (sc.layer2.verdict === "FAIL") sc.status = "FAIL";
+              else if (sc.layer2.verdict === "WARN" && sc.status === "PASS") sc.status = "WARN";
+              continue;
+            }
+          }
+
+          const req = buildVerifySourceDecisionsRequest({
+            scene: sc.scene,
+            sourceRange: meta.sourceRange,
+            sourceSlice: meta.sourceSlice,
+            knSceneSlice: meta.knSceneSlice,
+            aliasesSummary: l1.aliasesSummary,
+            hasJustifications: meta.hasJustifications,
+            model: modelName,
+          });
+          report.summary.layer2Calls += 1;
+          try {
+            const resp = await provider.runDecisionsRequest(req as unknown as DecisionsRequest);
+            const scored = scoreVerifySourceDecisionsResponse(
+              resp,
+              modelName,
+              meta.hasJustifications,
+            );
+            sc.layer2 = { ...scored, fromCache: false };
+            if (sc.layer2.verdict === "FAIL") sc.status = "FAIL";
+            else if (sc.layer2.verdict === "WARN" && sc.status === "PASS") sc.status = "WARN";
+
+            cache.entries[meta.cacheId] = {
+              cacheId: meta.cacheId,
+              promptVersion: VERIFY_SOURCE_PROMPT_VERSION,
+              model: modelName,
+              recordedAt: new Date().toISOString(),
+              scene: sc.scene,
+              result: scored,
+            };
+            const snapCache = { schemaVersion: cache.schemaVersion, entries: { ...cache.entries } };
+            cacheWriteQueue = cacheWriteQueue.then(() => {
+              try {
+                writeVerifySourceCacheToDisk(cachePath, snapCache);
+              } catch {
+                // Keep in-flight results intact on transient disk error
+              }
+            });
+            await cacheWriteQueue;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            sc.status = "FAIL";
+            sc.layer1.issues.push({
+              code: "Layer2ProviderError",
+              severity: "error",
+              message: `Layer 2 Decisions API error: ${msg}`,
+            });
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      await cacheWriteQueue;
+    }
+
+    finalizeVerifySourceSummary(report);
+    const useColor = !noColorFlag && !jsonFlag && !outPath && Boolean(process.stdout.isTTY);
+    const content = jsonFlag
+      ? `${JSON.stringify(report, null, 2)}\n`
+      : `${formatVerifySourceReportText(report, useColor)}\n`;
+    writeTextOutput(content, outPath);
+    return report.ok ? 0 : 1;
+  }
+
   if (command === "report") {
     const normRest = normalizeFlagArgs(
       rest,
@@ -882,6 +1368,7 @@ async function main(): Promise<number> {
   let onlyOverridesFlag = false;
   let onlyScenesFlag = false;
   let finaleFlag = false;
+  let strictFlag = false;
   let providerMode: "decisions" | "generate" = "decisions";
   let modelName: string | undefined;
   let explicitLock: string | undefined;
@@ -902,6 +1389,7 @@ async function main(): Promise<number> {
       if (arg === "--json") jsonFlag = true;
       else if (arg === "--no-color") noColorFlag = true;
       else if (arg === "--finale") finaleFlag = true;
+      else if (arg === "--strict") strictFlag = true;
       else if (arg === "--from-state") {
         fromStatePath = normRest[i + 1];
         if (!fromStatePath || fromStatePath.startsWith("-")) {
@@ -1114,6 +1602,7 @@ async function main(): Promise<number> {
       const res = compileKanon(source, fullPath.replace(/\\/g, "/"), {
         resolver,
         finale: finaleFlag && isTerminalEpisode,
+        strict: strictFlag,
         auditScope,
       });
       totalErrors += res.summary.errors;
@@ -1187,6 +1676,7 @@ async function main(): Promise<number> {
   const result = compileKanon(loaded.source, loaded.displayPath, {
     resolver: createFsModuleResolver(),
     finale: finaleFlag,
+    strict: strictFlag,
     auditScope,
     ...(initialState ? { initialState } : {}),
     ...(maxFacts !== undefined ? { maxAuditFacts: maxFacts } : {}),
@@ -1368,6 +1858,7 @@ async function main(): Promise<number> {
         });
 
   const abortController = new AbortController();
+  setMaxListeners(0, abortController.signal);
   const onSigInt = (): void => {
     if (!abortController.signal.aborted) {
       console.error("\nInterrupted (SIGINT) — stopping new requests; verified results are saved in lockfile.");

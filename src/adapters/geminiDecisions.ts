@@ -204,11 +204,49 @@ function makeSafeQuestionKey(
   return key;
 }
 
+export interface DecisionsRequestOptions {
+  includeCitations?: boolean;
+}
+
+function appendCitationQuestions(
+  item: AuditItem,
+  questions: Record<string, DecisionsQuestion>,
+  factKeyMap: Map<string, string>,
+  entityKeyMap: Map<string, string>,
+): void {
+  const factAlias = { n: 0 };
+  const entityAlias = { n: 0 };
+  for (const f of item.relevantFacts.slice(0, MAX_FACT_QUESTIONS)) {
+    const qKey = makeSafeQuestionKey(FACT_PREFIX, f.id, factKeyMap, factAlias);
+    questions[qKey] = {
+      type: "noul",
+      instructions:
+        item.kind === "override"
+          ? `Does this canon override directly involve or contradict canon fact '${f.id}'?`
+          : item.kind === "scene"
+            ? `Does this scene's continuity issue directly involve canon fact '${f.id}'?`
+            : `Does the target Dialogue line directly reference, leak, or contradict canon fact '${f.id}'?`,
+    };
+  }
+  for (const ent of collectEntityQuestionIds(item)) {
+    if (!VALID_DECISION_ENTITY_ID_RE.test(ent)) continue;
+    const qKey = makeSafeQuestionKey(ENTITY_PREFIX, ent, entityKeyMap, entityAlias);
+    questions[qKey] = {
+      type: "noul",
+      instructions:
+        item.kind === "override"
+          ? `Is '${ent}' directly implicated in this canon override?`
+          : item.kind === "scene"
+            ? `Is '${ent}' directly implicated in a causality or continuity issue in this scene?`
+            : `Is '${ent}' directly implicated in a continuity tension or epistemic issue in the target Dialogue line?`,
+    };
+  }
+}
+
 /**
- * Builds a Gemini Decisions API request (noul / choice / score) plus reverse key maps
- * for safe aliasing of Unicode or >56-char fact/entity identifiers.
+ * Builds a conditional pass-2 request containing ONLY `fact__*` and `entity__*` citation questions.
  */
-export function buildDecisionsRequestWithMaps(
+export function buildCitationRequestWithMaps(
   item: AuditItem,
   model = DEFAULT_DECISIONS_MODEL,
 ): DecisionsQuestionBuildResult {
@@ -216,8 +254,24 @@ export function buildDecisionsRequestWithMaps(
   const questions: Record<string, DecisionsQuestion> = {};
   const factKeyMap = new Map<string, string>();
   const entityKeyMap = new Map<string, string>();
-  const factAlias = { n: 0 };
-  const entityAlias = { n: 0 };
+  appendCitationQuestions(item, questions, factKeyMap, entityKeyMap);
+  return { request: { model, input, questions }, factKeyMap, entityKeyMap };
+}
+
+/**
+ * Builds a Gemini Decisions API request (noul / choice / score) plus reverse key maps
+ * for safe aliasing of Unicode or >56-char fact/entity identifiers.
+ */
+export function buildDecisionsRequestWithMaps(
+  item: AuditItem,
+  model = DEFAULT_DECISIONS_MODEL,
+  options?: DecisionsRequestOptions,
+): DecisionsQuestionBuildResult {
+  const includeCitations = options?.includeCitations ?? true;
+  const input = stripGenerateTail(item.suggestedPrompt);
+  const questions: Record<string, DecisionsQuestion> = {};
+  const factKeyMap = new Map<string, string>();
+  const entityKeyMap = new Map<string, string>();
 
   if (item.kind === "override") {
     questions["verdict"] = {
@@ -268,20 +322,8 @@ export function buildDecisionsRequestWithMaps(
       instructions:
         "Is there a strong, narratively coherent in-universe defense grounded in the provided canon supporting this override?",
     };
-    for (const f of item.relevantFacts.slice(0, MAX_FACT_QUESTIONS)) {
-      const qKey = makeSafeQuestionKey(FACT_PREFIX, f.id, factKeyMap, factAlias);
-      questions[qKey] = {
-        type: "noul",
-        instructions: `Does this canon override directly involve or contradict canon fact '${f.id}'?`,
-      };
-    }
-    for (const ent of collectEntityQuestionIds(item)) {
-      if (!VALID_DECISION_ENTITY_ID_RE.test(ent)) continue;
-      const qKey = makeSafeQuestionKey(ENTITY_PREFIX, ent, entityKeyMap, entityAlias);
-      questions[qKey] = {
-        type: "noul",
-        instructions: `Is '${ent}' directly implicated in this canon override?`,
-      };
+    if (includeCitations) {
+      appendCitationQuestions(item, questions, factKeyMap, entityKeyMap);
     }
   } else if (item.kind === "scene") {
     const hasAllows = item.allows.length > 0;
@@ -364,20 +406,8 @@ export function buildDecisionsRequestWithMaps(
       instructions:
         "Is there a strong, plausible in-universe reading where this scene's arrivals, state changes, and character decisions make causal sense?",
     };
-    for (const f of item.relevantFacts.slice(0, MAX_FACT_QUESTIONS)) {
-      const qKey = makeSafeQuestionKey(FACT_PREFIX, f.id, factKeyMap, factAlias);
-      questions[qKey] = {
-        type: "noul",
-        instructions: `Does this scene's continuity issue directly involve canon fact '${f.id}'?`,
-      };
-    }
-    for (const ent of collectEntityQuestionIds(item)) {
-      if (!VALID_DECISION_ENTITY_ID_RE.test(ent)) continue;
-      const qKey = makeSafeQuestionKey(ENTITY_PREFIX, ent, entityKeyMap, entityAlias);
-      questions[qKey] = {
-        type: "noul",
-        instructions: `Is '${ent}' directly implicated in a causality or continuity issue in this scene?`,
-      };
+    if (includeCitations) {
+      appendCitationQuestions(item, questions, factKeyMap, entityKeyMap);
     }
   } else {
     const hasOocAllows = Boolean(item.allows && item.allows.length > 0);
@@ -440,19 +470,8 @@ export function buildDecisionsRequestWithMaps(
       instructions:
         "Is there a strong, plausible in-universe reading where the target Dialogue line has no continuity error?",
     };
-    for (const f of item.relevantFacts.slice(0, MAX_FACT_QUESTIONS)) {
-      const qKey = makeSafeQuestionKey(FACT_PREFIX, f.id, factKeyMap, factAlias);
-      questions[qKey] = {
-        type: "noul",
-        instructions: `Does the target Dialogue line directly reference, leak, or contradict canon fact '${f.id}'?`,
-      };
-    }
-    for (const ent of collectEntityQuestionIds(item)) {
-      const qKey = makeSafeQuestionKey(ENTITY_PREFIX, ent, entityKeyMap, entityAlias);
-      questions[qKey] = {
-        type: "noul",
-        instructions: `Is '${ent}' directly implicated in a continuity tension or epistemic issue in the target Dialogue line?`,
-      };
+    if (includeCitations) {
+      appendCitationQuestions(item, questions, factKeyMap, entityKeyMap);
     }
   }
 
@@ -577,15 +596,18 @@ export function decisionsResponseToReceipt(
   const convCoincProb = safeNoul(convCoincAns);
   const unexpShiftProb = safeNoul(unexpShiftAns);
 
-  // Monotonic ungrounded escalation: applies consistently to both PASS and WARN
+  // Monotonic ungrounded escalation:
+  // For dialogue items, scene-level `allow ooc` excuses only apply when the dialogue itself shows an OOC signal.
+  const dialogueHasOocSignal = item.kind !== "dialogue" || oocProb >= 0.45 || verdict !== "PASS";
   let ungroundedEscalation = false;
-  if (groundedProb !== null && groundedProb <= 0.45) {
+  if (groundedProb !== null && groundedProb <= 0.45 && dialogueHasOocSignal) {
     const shouldFail = groundedProb <= 0.25 && (pFail >= 0.25 || weakOvProb >= 0.55);
     if (verdict === "PASS") {
       verdict = shouldFail ? "FAIL" : "WARN";
       ungroundedEscalation = true;
     } else if (verdict === "WARN" && shouldFail) {
       verdict = "FAIL";
+      downgradedFromFail = false;
       ungroundedEscalation = true;
     }
   }
@@ -595,7 +617,7 @@ export function decisionsResponseToReceipt(
     category = "none";
   } else if (
     ungroundedEscalation ||
-    (groundedProb !== null && groundedProb <= 0.45 && categoryAns.choice === "none")
+    (groundedProb !== null && groundedProb <= 0.45 && dialogueHasOocSignal && categoryAns.choice === "none")
   ) {
     category =
       item.kind === "override" && weakOvProb >= 0.55 ? "weak_override" : "ungrounded_excuse";
@@ -656,12 +678,12 @@ export function decisionsResponseToReceipt(
 
   const tensions_found: string[] = [];
   if (verdict !== "PASS") {
-    if (downgradedFromFail) {
+    if (downgradedFromFail && verdict === "WARN") {
       tensions_found.push(
         `Low-confidence FAIL downgraded to WARN (p_fail=${fmtPct(pFail)} < ${fmtPct(failThreshold)}).`,
       );
     }
-    if (groundedProb !== null && groundedProb <= 0.45) {
+    if (groundedProb !== null && groundedProb <= 0.45 && dialogueHasOocSignal) {
       tensions_found.push(
         `Justification not grounded in canon (is_grounded_in_canon=${fmtPct(groundedProb)}).`,
       );
@@ -714,11 +736,12 @@ export function decisionsResponseToReceipt(
         ? `idiot_plot=${fmtPct(idiotPlotProb)}, unexplained_arrival=${fmtPct(unexpArrivalProb)}, coincidence=${fmtPct(convCoincProb)}, shift=${fmtPct(unexpShiftProb)}${groundedSuffix}`
         : `has_epistemic_leak=${fmtPct(leakProb)}, is_out_of_character=${fmtPct(oocProb)}${groundedSuffix}`;
 
-  const downgradeNote = downgradedFromFail
-    ? " (downgraded from FAIL)"
-    : ungroundedEscalation
-      ? " (escalated: ungrounded excuse)"
-      : "";
+  const downgradeNote =
+    downgradedFromFail && verdict === "WARN"
+      ? " (downgraded from FAIL)"
+      : ungroundedEscalation
+        ? " (escalated: ungrounded excuse)"
+        : "";
   const metrics =
     `[${model}, output_tokens=${outTokens}] verdict=${verdict}${downgradeNote} (${fmtPct(safeVerdictConf)}), ` +
     `category=${category} (${fmtPct(categoryProb)}), severity=${severityAns.score.toFixed(2)}/2.00, ${primarySignal}.`;
@@ -869,14 +892,22 @@ export class GeminiDecisionsProvider implements AuditProvider {
     return res.raw as string;
   }
 
-  async auditItemWithMetrics(
-    item: AuditItem,
-    _promptVersion: string,
+  /**
+   * Sends a raw Gemini Decisions API request (reusing key pool, retries, and rate limits).
+   * Used by `kanon verify-source` Layer 2 with 0 output tokens.
+   */
+  async runDecisionsRequest(
+    request: DecisionsRequest,
     outerSignal?: AbortSignal,
-  ): Promise<AuditProviderCallResult> {
+  ): Promise<DecisionsApiResponse> {
+    return await this.sendDecisionsRequest(JSON.stringify(request), outerSignal);
+  }
+
+  private async sendDecisionsRequest(
+    bodyJson: string,
+    outerSignal?: AbortSignal,
+  ): Promise<DecisionsApiResponse> {
     const endpoint = `${this.baseUrl}/decisions`;
-    const built = buildDecisionsRequestWithMaps(item, this.model);
-    const bodyJson = JSON.stringify(built.request);
     const estTokens = estimateRequestTokens(bodyJson);
 
     let lastError: Error | null = null;
@@ -959,18 +990,7 @@ export class GeminiDecisionsProvider implements AuditProvider {
 
         lease.release(parsed.usage?.total_tokens);
         this.keyPool.reportSuccess(lease.keyIndex);
-
-        const receipt = decisionsResponseToReceipt(
-          item,
-          parsed,
-          this.model,
-          this.citationThreshold,
-          this.failThreshold,
-          built.factKeyMap,
-          built.entityKeyMap,
-        );
-        const metrics = extractDecisionMetrics(parsed);
-        return { raw: JSON.stringify(receipt), metrics };
+        return parsed;
       } catch (err) {
         if (outerSignal?.aborted) {
           lease.cancel();
@@ -1016,5 +1036,64 @@ export class GeminiDecisionsProvider implements AuditProvider {
     }
 
     throw lastError ?? new Error("Gemini Decisions API request failed after retries.");
+  }
+
+  async auditItemWithMetrics(
+    item: AuditItem,
+    _promptVersion: string,
+    outerSignal?: AbortSignal,
+  ): Promise<AuditProviderCallResult> {
+    // Pass 1: judgment questions only (skip fact__/entity__ citations unless WARN/FAIL)
+    const pass1Built = buildDecisionsRequestWithMaps(item, this.model, { includeCitations: false });
+    const pass1 = await this.sendDecisionsRequest(JSON.stringify(pass1Built.request), outerSignal);
+
+    const prelimReceipt = decisionsResponseToReceipt(
+      item,
+      pass1,
+      this.model,
+      this.citationThreshold,
+      this.failThreshold,
+      pass1Built.factKeyMap,
+      pass1Built.entityKeyMap,
+    );
+
+    const alreadyHasCitations = Object.keys(pass1.answers ?? {}).some(
+      (k) => k.startsWith(FACT_PREFIX) || k.startsWith(ENTITY_PREFIX),
+    );
+
+    if (prelimReceipt.verdict === "PASS" || alreadyHasCitations) {
+      const metrics = extractDecisionMetrics(pass1);
+      return { raw: JSON.stringify(prelimReceipt), metrics };
+    }
+
+    // Pass 2 (conditional): request fact__/entity__ citations only for WARN/FAIL items
+    const citeBuilt = buildCitationRequestWithMaps(item, this.model);
+    if (Object.keys(citeBuilt.request.questions).length === 0) {
+      const metrics = extractDecisionMetrics(pass1);
+      return { raw: JSON.stringify(prelimReceipt), metrics };
+    }
+
+    const pass2 = await this.sendDecisionsRequest(JSON.stringify(citeBuilt.request), outerSignal);
+    const merged: DecisionsApiResponse = {
+      answers: { ...(pass1.answers ?? {}), ...(pass2.answers ?? {}) },
+      usage: {
+        total_tokens: (pass1.usage?.total_tokens ?? 0) + (pass2.usage?.total_tokens ?? 0),
+        total_input_tokens:
+          (pass1.usage?.total_input_tokens ?? 0) + (pass2.usage?.total_input_tokens ?? 0),
+        total_output_tokens:
+          (pass1.usage?.total_output_tokens ?? 0) + (pass2.usage?.total_output_tokens ?? 0),
+      },
+    };
+    const finalReceipt = decisionsResponseToReceipt(
+      item,
+      merged,
+      this.model,
+      this.citationThreshold,
+      this.failThreshold,
+      citeBuilt.factKeyMap,
+      citeBuilt.entityKeyMap,
+    );
+    const metrics = extractDecisionMetrics(merged);
+    return { raw: JSON.stringify(finalReceipt), metrics };
   }
 }

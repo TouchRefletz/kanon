@@ -2,6 +2,7 @@ import type {
   ActionStmt,
   AllowStmt,
   AssumeStmt,
+  AttachStmt,
   BatchSetStmt,
   BinaryOp,
   BroadcastStmt,
@@ -12,7 +13,10 @@ import type {
   CheckpointStmt,
   ContinuesDecl,
   Declaration,
+  DestroyStmt,
+  DetachStmt,
   DialogueStmt,
+  DialogueThroughNode,
   Expr,
   FactDecl,
   FieldDeclNode,
@@ -27,6 +31,7 @@ import type {
   LearnStmt,
   LocationDecl,
   MoveStmt,
+  ObserveStmt,
   OverrideStmt,
   LawScope,
   PersonaDecl,
@@ -41,6 +46,7 @@ import type {
   SceneStmt,
   SceneTimeline,
   SetStmt,
+  SourceAnchorNode,
   TraitDecl,
   TransferStmt,
   TypeAnnotationNode,
@@ -221,6 +227,10 @@ export function parse(
     "KwCheckpoint",
     "KwRewind",
     "KwMove",
+    "KwObserve",
+    "KwAttach",
+    "KwDetach",
+    "KwDestroy",
   ]);
 
   const expectCustomFieldName = (context: string): IdentNode | null => {
@@ -235,7 +245,8 @@ export function parse(
 
   const isTopLevelStart = (): boolean =>
     isTopLevelKeyword(peek().kind) ||
-    (peek().kind === "Ident" && peek().lexeme === "event" && peek(1).kind === "KwFact");
+    (peek().kind === "Ident" && peek().lexeme === "event" && peek(1).kind === "KwFact") ||
+    (peek().kind === "Ident" && peek().lexeme === "ephemeral" && peek(1).kind === "KwLocation");
 
   const isSceneStmtKeyword = (kind: TokenKind): boolean =>
     kind === "KwRequires" ||
@@ -243,6 +254,10 @@ export function parse(
     kind === "KwMove" ||
     kind === "KwTransfer" ||
     kind === "KwLearn" ||
+    kind === "KwObserve" ||
+    kind === "KwAttach" ||
+    kind === "KwDetach" ||
+    kind === "KwDestroy" ||
     kind === "KwForget" ||
     kind === "KwCheckpoint" ||
     kind === "KwRewind" ||
@@ -655,7 +670,7 @@ export function parse(
       }
       case "KwPrev": {
         advance();
-        if (!expect("Dot", "Expected '.' after 'prev'.", "Use e.g. `prev.world.wish_made` or `prev.Gabriel.location`.")) {
+        if (!expect("Dot", "Expected '.' after 'prev'.", "Use e.g. `prev.world.alarm_active` or `prev.Alice.location`.")) {
           return null;
         }
         if (peek().kind === "KwPrev") {
@@ -672,7 +687,7 @@ export function parse(
           error(
             peek(),
             `Expected 'world' or an entity identifier after 'prev.', got '${peek().lexeme || "EOF"}'.`,
-            "Use e.g. `prev.world.wish_made` or `prev.Gabriel.alive`.",
+            "Use e.g. `prev.world.alarm_active` or `prev.Alice.alive`.",
           );
           return null;
         }
@@ -700,7 +715,10 @@ export function parse(
 
   // --- Declarations ---
 
-  const parseLocationDecl = (): LocationDecl | null => {
+  const parseLocationDecl = (
+    isEphemeral = false,
+    prefixSpan?: Token["span"],
+  ): LocationDecl | null => {
     const kw = advance();
     const id = expectIdent("location");
     if (!id) return null;
@@ -783,11 +801,12 @@ export function parse(
     return {
       kind: "LocationDecl",
       id,
+      ...(isEphemeral ? { isEphemeral: true } : {}),
       adjacent,
       adjacentSpan,
       monitors,
       monitorsSpan,
-      span: mergeSpans(kw.span, endSpan),
+      span: mergeSpans(prefixSpan ?? kw.span, endSpan),
     };
   };
 
@@ -805,6 +824,7 @@ export function parse(
     let description: FactDecl["description"] = null;
     let isPublic: FactDecl["isPublic"] = null;
     let isCommon: FactDecl["isCommon"] = null;
+    let knownBy: FactDecl["knownBy"] = null;
     let keywords: FactDecl["keywords"] = null;
 
     while (!isAtEnd() && !check("RBrace")) {
@@ -892,6 +912,29 @@ export function parse(
           error(valTok, `Expected boolean literal ('true' or 'false') for fact 'common' field.`);
           advance();
         }
+      } else if (field.name === "known_by") {
+        const lbracket = expect("LBracket", "Expected '[' to start fact 'known_by' list.");
+        if (lbracket) {
+          const targets: IdentNode[] = [];
+          while (!isAtEnd() && !check("RBracket")) {
+            const ref = expectIdent("character or trait in fact 'known_by' list");
+            if (ref) targets.push(ref);
+            if (!match("Comma")) break;
+          }
+          const rbracket = expect("RBracket", "Expected ']' to close fact 'known_by' list.");
+          const listSpan = mergeSpans(lbracket.span, rbracket ? rbracket.span : previous().span);
+          if (knownBy) {
+            diagnostics.push({
+              code: "DuplicateSymbolError",
+              severity: "error",
+              message: `Duplicate field 'known_by' on fact '${id.name}'.`,
+              span: field.span,
+              related: [{ message: "Previous 'known_by' field is here.", span: knownBy.span }],
+            });
+          } else {
+            knownBy = { targets, span: listSpan };
+          }
+        }
       } else if (field.name === "keywords") {
         const lbracket = expect("LBracket", "Expected '[' to start fact 'keywords' string list.");
         if (lbracket) {
@@ -921,7 +964,7 @@ export function parse(
           severity: "error",
           message: `Unknown field '${field.name}' on fact '${id.name}'.`,
           span: field.span,
-          hint: "Valid fields are 'truth', 'description', 'public', 'common', and 'keywords'.",
+          hint: "Valid fields are 'truth', 'description', 'public', 'common', 'known_by', and 'keywords'.",
         });
         skipMalformedValue();
       }
@@ -938,6 +981,7 @@ export function parse(
       description,
       isPublic,
       ...(isCommon ? { isCommon } : {}),
+      ...(knownBy ? { knownBy } : {}),
       ...(keywords ? { keywords } : {}),
       span: mergeSpans(prefixSpan ?? kw.span, rbrace ? rbrace.span : previous().span),
     };
@@ -1191,6 +1235,8 @@ export function parse(
     if (!expect("LBrace", `Expected '{' after trait '${id.name}'.`)) return null;
 
     const fields: FieldDeclNode[] = [];
+    let knowledge: KnowledgeEntryNode[] | null = null;
+    let knowledgeSpan: Token["span"] | null = null;
     while (!isAtEnd() && !check("RBrace")) {
       skipOptionalCommas();
       if (check("RBrace") || isTopLevelStart()) break;
@@ -1200,11 +1246,29 @@ export function parse(
       } else if (check("KwVar")) {
         const field = parseFieldDecl("var");
         if (field) fields.push(field);
+      } else if (check("Ident") && peek().lexeme === "knowledge") {
+        const kField = advance();
+        if (!expect("Eq", "Expected '=' after 'knowledge'.")) continue;
+        const parsedMap = parseKnowledgeMap();
+        if (parsedMap) {
+          if (knowledgeSpan) {
+            diagnostics.push({
+              code: "DuplicateSymbolError",
+              severity: "error",
+              message: `Duplicate 'knowledge' block on trait '${id.name}'.`,
+              span: kField.span,
+              related: [{ message: "Previous 'knowledge' block is here.", span: knowledgeSpan }],
+            });
+          } else {
+            knowledge = parsedMap.entries;
+            knowledgeSpan = mergeSpans(kField.span, parsedMap.span);
+          }
+        }
       } else {
         error(
           peek(),
-          `Expected 'const' or 'var' declaration inside trait '${id.name}', got '${peek().lexeme || "EOF"}'.`,
-          "Declare trait fields with `const <name>: <Type> = <default>` or `var <name>: <Type> = <default>`.",
+          `Expected 'const', 'var', or 'knowledge' declaration inside trait '${id.name}', got '${peek().lexeme || "EOF"}'.`,
+          "Declare trait fields with `const <name>: <Type> = <default>`, `var <name>: <Type> = <default>`, or `knowledge = { <Fact>: <Epistemic> }`.",
         );
         advance();
       }
@@ -1217,6 +1281,7 @@ export function parse(
       id,
       target,
       fields,
+      ...(knowledge ? { knowledge, knowledgeSpan } : {}),
       span: mergeSpans(kw.span, rbrace ? rbrace.span : previous().span),
     };
   };
@@ -1436,6 +1501,8 @@ export function parse(
     let locationSpan: Token["span"] | null = null;
     let locationDeclared = false;
     let secret: ItemDecl["secret"] = null;
+    let name: ItemDecl["name"] = null;
+    let keywords: ItemDecl["keywords"] = null;
     const fieldOverrides: CharacterStateFieldNode[] = [];
     let endSpan = traits.length > 0 ? traits[traits.length - 1]!.span : id.span;
 
@@ -1551,6 +1618,44 @@ export function parse(
             error(valTok, `Expected boolean literal or Fact identifier for item 'secret' field.`);
             advance();
           }
+        } else if (field.name === "name") {
+          const str = expect("String", "Expected string literal for item 'name'.");
+          if (str) {
+            if (name) {
+              diagnostics.push({
+                code: "DuplicateSymbolError",
+                severity: "error",
+                message: `Duplicate field 'name' on item '${id.name}'.`,
+                span: field.span,
+                related: [{ message: "Previous 'name' field is here.", span: name.span }],
+              });
+            } else {
+              name = { value: str.lexeme, span: str.span };
+            }
+          }
+        } else if (field.name === "keywords") {
+          const lbracket = expect("LBracket", "Expected '[' to start item 'keywords' string list.");
+          if (lbracket) {
+            const vals: string[] = [];
+            while (!isAtEnd() && !check("RBracket")) {
+              const s = expect("String", "Expected string literal in item 'keywords' list.");
+              if (s) vals.push(s.lexeme);
+              if (!match("Comma")) break;
+            }
+            const rbracket = expect("RBracket", "Expected ']' to close item 'keywords' list.");
+            const listSpan = mergeSpans(lbracket.span, rbracket ? rbracket.span : previous().span);
+            if (keywords) {
+              diagnostics.push({
+                code: "DuplicateSymbolError",
+                severity: "error",
+                message: `Duplicate field 'keywords' on item '${id.name}'.`,
+                span: field.span,
+                related: [{ message: "Previous 'keywords' field is here.", span: keywords.span }],
+              });
+            } else {
+              keywords = { values: vals, span: listSpan };
+            }
+          }
         } else if (field.name === "location") {
           let parsedLoc: IdentNode | null = null;
           let parsedIsNull = false;
@@ -1614,6 +1719,8 @@ export function parse(
       locationIsExplicitNull,
       locationSpan,
       secret,
+      ...(name ? { name } : {}),
+      ...(keywords ? { keywords } : {}),
       fieldOverrides,
       span: mergeSpans(kw.span, endSpan),
     };
@@ -1654,10 +1761,34 @@ export function parse(
     const kindLabel = isAxiom ? "axiom" : "law";
     const id = expectIdent(kindLabel);
     if (!id) return null;
-    if (!expect("LBrace", `Expected '{' after ${kindLabel} '${id.name}'.`)) return null;
-
     let scope: LawScope = "scene";
     let scopeSpan: Token["span"] | null = null;
+    if (peek().kind === "Ident" && peek().lexeme === "on") {
+      advance();
+      const sTok = peek();
+      if (sTok.kind === "KwScene") {
+        advance();
+        scope = "scene";
+        scopeSpan = sTok.span;
+      } else if (sTok.kind === "Ident" && sTok.lexeme === "step") {
+        advance();
+        scope = "step";
+        scopeSpan = sTok.span;
+      } else if (sTok.kind === "Ident" && sTok.lexeme === "series") {
+        advance();
+        scope = "series";
+        scopeSpan = sTok.span;
+      } else {
+        error(
+          sTok,
+          `Invalid scope '${sTok.lexeme || "EOF"}' after 'on' in ${kindLabel} '${id.name}'.`,
+          "Valid scopes are 'on step', 'on scene', and 'on series'.",
+        );
+        if (!check("LBrace") && !isAtEnd()) advance();
+      }
+    }
+    if (!expect("LBrace", `Expected '{' after ${kindLabel} '${id.name}'.`)) return null;
+
     let rule: Expr | null = null;
     let ruleSource = "";
     let description: LawDecl["description"] = null;
@@ -2271,16 +2402,144 @@ export function parse(
         };
         return stmt;
       }
+      case "KwObserve": {
+        advance();
+        const observer = expectIdent("observer character or persona in 'observe'");
+        if (!observer) return null;
+        const fact = expectIdent("fact in 'observe'");
+        if (!fact) return null;
+        let state: IdentNode | undefined;
+        let target: IdentNode | undefined;
+        let via: { value: string; span: Token["span"] } | undefined;
+        let endSpan = fact.span;
+
+        if (match("KwAs")) {
+          const parsedState = expectIdent("epistemic state in 'observe'");
+          if (!parsedState) return null;
+          state = parsedState;
+          endSpan = parsedState.span;
+        }
+        if (match("KwOf")) {
+          const parsedTarget = expectIdent("target entity or location after 'of' in 'observe'");
+          if (!parsedTarget) return null;
+          target = parsedTarget;
+          endSpan = parsedTarget.span;
+        }
+        if (peek().kind === "Ident" && peek().lexeme === "via") {
+          advance();
+          const viaTok = expect("String", "Expected evidence string literal after 'via' in 'observe'.");
+          if (!viaTok) return null;
+          via = { value: viaTok.lexeme, span: viaTok.span };
+          endSpan = viaTok.span;
+        }
+        const stmt: ObserveStmt = {
+          kind: "ObserveStmt",
+          observer,
+          fact,
+          ...(state ? { state } : {}),
+          ...(target ? { target } : {}),
+          ...(via ? { via } : {}),
+          span: mergeSpans(tok.span, endSpan),
+        };
+        return stmt;
+      }
+      case "KwAttach": {
+        advance();
+        const entities: IdentNode[] = [];
+        if (match("LBracket")) {
+          while (!isAtEnd() && !check("RBracket")) {
+            const eId = expectIdent("character or persona in 'attach'");
+            if (eId) entities.push(eId);
+            if (!match("Comma")) break;
+          }
+          if (!expect("RBracket", "Expected ']' to close 'attach' entity list.")) return null;
+        } else {
+          const eId = expectIdent("character or persona in 'attach'");
+          if (!eId) return null;
+          entities.push(eId);
+        }
+        if (!expect("KwTo", "Expected 'to' in 'attach' statement.", "Syntax: `attach <Entity> to <Host>`.")) {
+          return null;
+        }
+        const host = expectIdent("host character or persona in 'attach'");
+        if (!host) return null;
+        const stmt: AttachStmt = {
+          kind: "AttachStmt",
+          entities,
+          host,
+          span: mergeSpans(tok.span, host.span),
+        };
+        return stmt;
+      }
+      case "KwDetach": {
+        advance();
+        const entities: IdentNode[] = [];
+        let endSpan = tok.span;
+        if (match("LBracket")) {
+          while (!isAtEnd() && !check("RBracket")) {
+            const eId = expectIdent("character or persona in 'detach'");
+            if (eId) entities.push(eId);
+            if (!match("Comma")) break;
+          }
+          const rb = expect("RBracket", "Expected ']' to close 'detach' entity list.");
+          endSpan = rb ? rb.span : previous().span;
+        } else {
+          const eId = expectIdent("character or persona in 'detach'");
+          if (!eId) return null;
+          entities.push(eId);
+          endSpan = eId.span;
+        }
+        const stmt: DetachStmt = {
+          kind: "DetachStmt",
+          entities,
+          span: mergeSpans(tok.span, endSpan),
+        };
+        return stmt;
+      }
+      case "KwDestroy": {
+        advance();
+        const item = expectIdent("item in 'destroy'");
+        if (!item) return null;
+        let actor: IdentNode | undefined;
+        let endSpan = item.span;
+        if (peek().kind === "Ident" && peek().lexeme === "by") {
+          advance();
+          const parsedActor = expectIdent("actor character or persona after 'by'");
+          if (!parsedActor) return null;
+          actor = parsedActor;
+          endSpan = parsedActor.span;
+        }
+        const stmt: DestroyStmt = {
+          kind: "DestroyStmt",
+          item,
+          ...(actor ? { actor } : {}),
+          span: mergeSpans(tok.span, endSpan),
+        };
+        return stmt;
+      }
       case "KwDialogue": {
         advance();
         const character = expectIdent("speaker character or persona in 'dialogue'");
         if (!character) return null;
+        let through: DialogueThroughNode | undefined;
+        if (peek().kind === "Ident" && peek().lexeme === "through") {
+          advance();
+          if (check("String")) {
+            const chTok = advance();
+            through = { kind: "channel", value: chTok.lexeme, span: chTok.span };
+          } else {
+            const target = expectIdent("vessel or medium after 'through' in 'dialogue'");
+            if (!target) return null;
+            through = { kind: "entity", target, span: target.span };
+          }
+        }
         if (!expect("Colon", `Expected ':' after '${character.name}' in 'dialogue'.`)) return null;
         const textTok = expect("String", "Expected dialogue string literal.");
         if (!textTok) return null;
         const stmt: DialogueStmt = {
           kind: "DialogueStmt",
           character,
+          ...(through ? { through } : {}),
           text: textTok.lexeme,
           textSpan: textTok.span,
           span: mergeSpans(tok.span, textTok.span),
@@ -2291,7 +2550,7 @@ export function parse(
         error(
           tok,
           `Unexpected token '${tok.lexeme || "EOF"}' in scene body.`,
-          "Valid statements: 'requires', 'set', 'move', 'transfer', 'learn', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
+          "Valid statements: 'requires', 'set', 'move', 'transfer', 'destroy', 'learn', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
         );
         advance();
         return null;
@@ -2311,10 +2570,70 @@ export function parse(
     let atLocation: IdentNode | undefined;
     let presentCharacters: IdentNode[] | undefined;
     let presentSpan: Token["span"] | undefined;
+    let sourceAnchor: SourceAnchorNode | undefined;
 
     while (!isAtEnd() && !check("LBrace")) {
       const hTok = peek();
-      if (hTok.kind === "Ident" && hTok.lexeme === "from") {
+      if (hTok.kind === "At") {
+        const atTok = advance();
+        const tagTok = peek();
+        if (tagTok.kind !== "Ident" || tagTok.lexeme !== "source") {
+          error(
+            tagTok,
+            `Expected 'source' after '@' in scene header, got '${tagTok.lexeme || "EOF"}'.`,
+            "Syntax: `@source L<start>-L<end>` or `@source L<line>`.",
+          );
+          if (!isAtEnd() && !check("LBrace")) advance();
+          continue;
+        }
+        advance();
+        const parseLineToken = (label: string): { line: number; span: Token["span"] } | null => {
+          const lt = peek();
+          if (lt.kind !== "Ident") {
+            error(
+              lt,
+              `Expected line anchor (e.g. L12) for ${label} in '@source', got '${lt.lexeme || "EOF"}'.`,
+              "Syntax: `@source L<start>-L<end>`.",
+            );
+            return null;
+          }
+          const m = /^L(\d+)$/.exec(lt.lexeme);
+          if (!m) {
+            error(
+              lt,
+              `Invalid line anchor '${lt.lexeme}' for ${label} in '@source'.`,
+              "Line anchors must use uppercase 'L' followed by digits, e.g. `L10-L42`.",
+            );
+            return null;
+          }
+          advance();
+          return { line: Number.parseInt(m[1]!, 10), span: lt.span };
+        };
+        const startAnchor = parseLineToken("start line");
+        if (!startAnchor) continue;
+        let endAnchor = startAnchor;
+        if (match("Minus")) {
+          const parsedEnd = parseLineToken("end line");
+          if (!parsedEnd) continue;
+          endAnchor = parsedEnd;
+        }
+        const anchorSpan = mergeSpans(atTok.span, endAnchor.span);
+        if (sourceAnchor) {
+          diagnostics.push({
+            code: "DuplicateSymbolError",
+            severity: "error",
+            message: `Duplicate '@source' anchor on scene "${nameTok.lexeme}".`,
+            span: anchorSpan,
+            related: [{ message: "Previous '@source' anchor is here.", span: sourceAnchor.span }],
+          });
+        } else {
+          sourceAnchor = {
+            startLine: startAnchor.line,
+            endLine: endAnchor.line,
+            span: anchorSpan,
+          };
+        }
+      } else if (hTok.kind === "Ident" && hTok.lexeme === "from") {
         advance();
         const initTok = peek();
         if (initTok.kind !== "Ident" || initTok.lexeme !== "initial") {
@@ -2406,6 +2725,7 @@ export function parse(
       ...(fromInitial ? { fromInitial, fromInitialSpan } : {}),
       ...(atLocation ? { atLocation } : {}),
       ...(presentCharacters !== undefined ? { presentCharacters, presentSpan } : {}),
+      ...(sourceAnchor ? { sourceAnchor } : {}),
       statements,
       span: mergeSpans(prefixSpan ?? kw.span, rbrace ? rbrace.span : previous().span),
     };
@@ -2479,10 +2799,15 @@ export function parse(
           decl = parseFactDecl(true, eventTok.span);
           break;
         }
+        if (tok.lexeme === "ephemeral" && peek(1).kind === "KwLocation") {
+          const ephTok = advance();
+          decl = parseLocationDecl(true, ephTok.span);
+          break;
+        }
         error(
           tok,
           `Unexpected top-level token '${tok.lexeme || "EOF"}'.`,
-          "Valid declarations: 'import', 'continues', 'location', 'fact', 'event fact', 'persona', 'trait', 'pred', 'character', 'item', 'world', 'law', 'axiom', 'scene', 'flashback scene', 'flashforward scene'.",
+          "Valid declarations: 'import', 'continues', 'location', 'ephemeral location', 'fact', 'event fact', 'persona', 'trait', 'pred', 'character', 'item', 'world', 'law', 'axiom', 'scene', 'flashback scene', 'flashforward scene'.",
         );
         advance();
         synchronizeTopLevel();

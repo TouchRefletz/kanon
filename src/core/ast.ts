@@ -43,6 +43,7 @@ export interface CharacterStateBlockNode {
 export interface LocationDecl {
   kind: "LocationDecl";
   id: IdentNode;
+  isEphemeral?: boolean;
   adjacent: IdentNode[];
   adjacentSpan: Span | null;
   monitors: IdentNode[];
@@ -59,6 +60,7 @@ export interface FactDecl {
   description: { value: string; span: Span } | null;
   isPublic: { value: boolean; span: Span } | null;
   isCommon?: { value: boolean; span: Span } | null;
+  knownBy?: { targets: IdentNode[]; span: Span } | null;
   keywords?: { values: string[]; span: Span } | null;
   span: Span;
 }
@@ -78,6 +80,8 @@ export interface TraitDecl {
   id: IdentNode;
   target: TraitTarget;
   fields: FieldDeclNode[];
+  knowledge?: KnowledgeEntryNode[] | null;
+  knowledgeSpan?: Span | null;
   span: Span;
 }
 
@@ -129,6 +133,8 @@ export interface ItemDecl {
   locationIsExplicitNull: boolean;
   locationSpan: Span | null;
   secret: ItemSecretSpec | null;
+  name?: { value: string; span: Span } | null;
+  keywords?: { values: string[]; span: Span } | null;
   fieldOverrides: CharacterStateFieldNode[];
   span: Span;
 }
@@ -269,9 +275,44 @@ export interface UnmaskStmt {
   span: Span;
 }
 
+export interface ObserveStmt {
+  kind: "ObserveStmt";
+  observer: IdentNode;
+  fact: IdentNode;
+  state?: IdentNode;
+  target?: IdentNode;
+  via?: { value: string; span: Span };
+  span: Span;
+}
+
+export interface AttachStmt {
+  kind: "AttachStmt";
+  entities: IdentNode[];
+  host: IdentNode;
+  span: Span;
+}
+
+export interface DetachStmt {
+  kind: "DetachStmt";
+  entities: IdentNode[];
+  span: Span;
+}
+
+export interface DestroyStmt {
+  kind: "DestroyStmt";
+  item: IdentNode;
+  actor?: IdentNode;
+  span: Span;
+}
+
+export type DialogueThroughNode =
+  | { kind: "entity"; target: IdentNode; span: Span }
+  | { kind: "channel"; value: string; span: Span };
+
 export interface DialogueStmt {
   kind: "DialogueStmt";
   character: IdentNode;
+  through?: DialogueThroughNode;
   text: string;
   textSpan: Span;
   span: Span;
@@ -323,6 +364,10 @@ export type SceneStmt =
   | MoveStmt
   | TransferStmt
   | LearnStmt
+  | ObserveStmt
+  | AttachStmt
+  | DetachStmt
+  | DestroyStmt
   | ForgetStmt
   | CheckpointStmt
   | RewindStmt
@@ -336,6 +381,12 @@ export type SceneStmt =
 
 export type SceneTimeline = "main" | "flashback" | "flashforward";
 
+export interface SourceAnchorNode {
+  startLine: number;
+  endLine: number;
+  span: Span;
+}
+
 export interface SceneDecl {
   kind: "SceneDecl";
   name: string;
@@ -346,6 +397,7 @@ export interface SceneDecl {
   atLocation?: IdentNode;
   presentCharacters?: IdentNode[];
   presentSpan?: Span;
+  sourceAnchor?: SourceAnchorNode;
   statements: SceneStmt[];
   span: Span;
 }
