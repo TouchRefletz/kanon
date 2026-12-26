@@ -1,0 +1,78 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Kanon",
+  "scopeName": "source.kanon",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#annotations" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#epistemic" },
+    { "include": "#types" },
+    { "include": "#keywords" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.kanon", "match": "//.*$" },
+        { "name": "comment.block.kanon", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "annotations": {
+      "patterns": [
+        { "name": "meta.annotation.kanon", "match": "@source\\s+L\\d+(?:-L\\d+)?" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.kanon",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.kanon", "match": "\\\\." }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.float.kanon", "match": "\\b\\d+\\.\\d+\\b" },
+        { "name": "constant.numeric.integer.kanon", "match": "\\b\\d+\\b" }
+      ]
+    },
+    "epistemic": {
+      "patterns": [
+        {
+          "name": "constant.language.epistemic.kanon",
+          "match": "\\b(Unaware|Suspects|Believes|Disbelieves|Knows|KnowsFalse)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.kanon",
+          "match": "\\b(Bool|Int|Float|String|Location|Character|Item|Fact|Persona|Epistemic)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.kanon",
+          "match": "\\b(import|continues|location|ephemeral|fact|event|character|persona|trait|pred|item|world|law|axiom|scene|flashback|flashforward|recount|const|var|state|requires|set|move|transfer|learn|observe|attach|detach|destroy|forget|broadcast|assume|unmask|checkpoint|rewind|override|permanent|because|allow|action|dialogue|through|from|initial|at|with|by|to|as|of|via|for|on|step|series|all|except|keeping|keep|knowledge|implies|prev|forall|exists|where|count|once|eventually|within)\\b"
+        },
+        {
+          "name": "constant.language.boolean.kanon",
+          "match": "\\b(true|false|null)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.kanon",
+          "match": "(=>|\\?\\.|&&|\\|\\||==|!=|<=|>=|[=!<>/+*\\-?])"
+        }
+      ]
+    }
+  }
+}

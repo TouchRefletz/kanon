@@ -246,7 +246,8 @@ export function parse(
   const isTopLevelStart = (): boolean =>
     isTopLevelKeyword(peek().kind) ||
     (peek().kind === "Ident" && peek().lexeme === "event" && peek(1).kind === "KwFact") ||
-    (peek().kind === "Ident" && peek().lexeme === "ephemeral" && peek(1).kind === "KwLocation");
+    (peek().kind === "Ident" && peek().lexeme === "ephemeral" && peek(1).kind === "KwLocation") ||
+    (peek().kind === "Ident" && peek().lexeme === "recount" && peek(1).kind === "KwScene");
 
   const isSceneStmtKeyword = (kind: TokenKind): boolean =>
     kind === "KwRequires" ||
@@ -2568,6 +2569,7 @@ export function parse(
     let fromInitial = false;
     let fromInitialSpan: Token["span"] | undefined;
     let atLocation: IdentNode | undefined;
+    let recountBy: IdentNode | undefined;
     let presentCharacters: IdentNode[] | undefined;
     let presentSpan: Token["span"] | undefined;
     let sourceAnchor: SourceAnchorNode | undefined;
@@ -2633,6 +2635,17 @@ export function parse(
             span: anchorSpan,
           };
         }
+      } else if (hTok.kind === "Ident" && hTok.lexeme === "by") {
+        advance();
+        const witnessId = expectIdent("witness character or persona after 'by' in recount scene header");
+        if (!witnessId) continue;
+        if (timeline !== "recount") {
+          error(hTok, "'by <Witness>' is only allowed on 'recount' scenes.");
+        } else if (recountBy) {
+          error(hTok, "Duplicate 'by <Witness>' clause in recount scene header.");
+        } else {
+          recountBy = witnessId;
+        }
       } else if (hTok.kind === "Ident" && hTok.lexeme === "from") {
         advance();
         const initTok = peek();
@@ -2650,7 +2663,7 @@ export function parse(
         if (timeline === "main") {
           error(
             clauseSpan ? { ...hTok, span: clauseSpan } : hTok,
-            "'from initial' is only allowed on 'flashback' or 'flashforward' scenes.",
+            "'from initial' is only allowed on 'flashback', 'flashforward', or 'recount' scenes.",
           );
         } else if (fromInitial) {
           error(hTok, "Duplicate 'from initial' clause in scene header.");
@@ -2663,7 +2676,7 @@ export function parse(
         const locId = expectIdent("location after 'at' in scene header");
         if (!locId) continue;
         if (timeline === "main") {
-          error(hTok, "'at <Location>' is only allowed on 'flashback' or 'flashforward' scenes.");
+          error(hTok, "'at <Location>' is only allowed on 'flashback', 'flashforward', or 'recount' scenes.");
         } else if (atLocation) {
           error(hTok, "Duplicate 'at <Location>' clause in scene header.");
         } else {
@@ -2682,7 +2695,7 @@ export function parse(
         const rbracket = expect("RBracket", "Expected ']' to close 'with [...]' scene header.");
         const listSpan = mergeSpans(lbracket.span, rbracket ? rbracket.span : previous().span);
         if (timeline === "main") {
-          error(hTok, "'with [...]' is only allowed on 'flashback' or 'flashforward' scenes.");
+          error(hTok, "'with [...]' is only allowed on 'flashback', 'flashforward', or 'recount' scenes.");
         } else if (presentCharacters !== undefined) {
           error(hTok, "Duplicate 'with [...]' clause in scene header.");
         } else {
@@ -2692,6 +2705,14 @@ export function parse(
       } else {
         break;
       }
+    }
+
+    if (timeline === "recount" && !recountBy) {
+      error(
+        nameTok,
+        `'recount' scene "${nameTok.lexeme}" requires 'by <Witness>'.`,
+        'Syntax: `recount scene "Name" by <Witness> { ... }`.',
+      );
     }
 
     if (!expect("LBrace", `Expected '{' after scene "${nameTok.lexeme}".`)) return null;
@@ -2722,6 +2743,7 @@ export function parse(
       name: nameTok.lexeme,
       nameSpan: nameTok.span,
       timeline,
+      ...(recountBy ? { recountBy } : {}),
       ...(fromInitial ? { fromInitial, fromInitialSpan } : {}),
       ...(atLocation ? { atLocation } : {}),
       ...(presentCharacters !== undefined ? { presentCharacters, presentSpan } : {}),
@@ -2804,10 +2826,15 @@ export function parse(
           decl = parseLocationDecl(true, ephTok.span);
           break;
         }
+        if (tok.lexeme === "recount" && peek(1).kind === "KwScene") {
+          const recTok = advance();
+          decl = parseSceneDecl("recount", recTok.span);
+          break;
+        }
         error(
           tok,
           `Unexpected top-level token '${tok.lexeme || "EOF"}'.`,
-          "Valid declarations: 'import', 'continues', 'location', 'ephemeral location', 'fact', 'event fact', 'persona', 'trait', 'pred', 'character', 'item', 'world', 'law', 'axiom', 'scene', 'flashback scene', 'flashforward scene'.",
+          "Valid declarations: 'import', 'continues', 'location', 'ephemeral location', 'fact', 'event fact', 'persona', 'trait', 'pred', 'character', 'item', 'world', 'law', 'axiom', 'scene', 'flashback scene', 'flashforward scene', 'recount scene'.",
         );
         advance();
         synchronizeTopLevel();

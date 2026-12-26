@@ -16,7 +16,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.7.1-EF4444?style=flat-square&labelColor=18181B" alt="Version v0.7.1" />
+  <img src="https://img.shields.io/badge/version-v0.8.0-EF4444?style=flat-square&labelColor=18181B" alt="Version v0.8.0" />
   <a href="https://github.com/TouchRefletz/kanon/actions/workflows/ci.yml">
     <img src="https://github.com/TouchRefletz/kanon/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
   </a>
@@ -228,7 +228,7 @@ scene "Midnight_Handoff" {
 | `item` | Tracked physical props & clues | `owner`, `container`, `location`, `secret`, `name`, `keywords`, `destroyed` |
 | `world` | Global mutable state | Typed variables (`Bool`, `Int`, `Float`, `String`, optionals) |
 | `law` / `axiom` | Hard invariants & temporal obligations | `scope = step \| scene \| series` (`on step \| scene \| series`), supports `prev.*` in `step` & `scene` |
-| `scene` | Narrative execution block | Supports `@source L<start>-L<end>`, `flashback scene` & `flashforward scene` (`from initial at ... with [...]`) |
+| `scene` | Narrative execution block | Supports `@source L<start>-L<end>`, `flashback scene`, `flashforward scene`, and `recount scene ... by <Witness>` |
 
 ### Scene Commands
 
@@ -269,6 +269,7 @@ kanon verify-source <file.kn> --source <roteiro.md|roteiro.fountain> [--source-f
 kanon audit <file.kn> [options]
 kanon report <dir> [--format md|json] [--json] [--out <path>] [--top <N>] [--lock-mode <mode>] [--audit-scope <mode>] [--max-facts <n>]
 kanon dismiss <file.kn> <item-id> --reason "<text>" [--lock <path>] [--lock-mode <mode>] [--from-state <path>] [--finale] [--audit-scope <mode>] [--max-facts <n>]
+kanon lsp
 kanon --help
 kanon --version
 ```
@@ -284,6 +285,7 @@ kanon --version
 | `audit` | Build the deterministic semantic audit payload and run Gemini auditing (or dump JSON offline with `--dry-run`). |
 | `report` | Aggregate hard checks, overrides, audit verdicts, category rankings, and worst inconsistencies across a directory. |
 | `dismiss` | Record a human dismissal locked strictly to a specific audit item hash inside the lockfile. |
+| `lsp` | Start the zero-dependency Language Server (JSON-RPC 2.0 over stdio) for VS Code, Neovim, and other editors. |
 
 ### `audit` Options
 
@@ -356,6 +358,8 @@ kanon/
 ├── docs/
 │   ├── LANGUAGE.md            # Concise .kn syntax, types, epistemics & commands guide
 │   └── WORKFLOW.md            # Practical CLI, series checkpoints, verify-source & audit guide
+├── editors/
+│   └── vscode/                # VS Code extension & TextMate grammar for .kn (+ Neovim LSP setup)
 ├── examples/
 │   ├── 01-glass-observatory/  # Core DSL, personas, on-step laws, @source, Fountain & broken demo
 │   ├── 02-orbital-station/    # Multi-episode series (bible/, import, continues, --finale)
@@ -375,6 +379,7 @@ kanon/
 │   │   ├── sourceParser.ts    # .fountain & .md/wiki-transcript scene slice parser
 │   │   ├── verifySource.ts    # Layer 1 deterministic + Layer 2 Decisions fidelity verifier
 │   │   ├── fountainExport.ts  # Deterministic Fountain 1.1 exporter (0 tokens)
+│   │   ├── lspService.ts      # Pure LSP diagnostics, completion, definition & live hover
 │   │   ├── auditPayload.ts    # Deterministic relevance scoping & surgical item hashing
 │   │   ├── auditCage.ts       # Receipt schema & grounding verification
 │   │   ├── auditRunner.ts     # Concurrent audit runner with lockfile caching
@@ -389,7 +394,8 @@ kanon/
 │   │   ├── lockfileFs.ts          # Atomic per-episode & legacy lockfile persistence
 │   │   └── verifySourceCacheFs.ts # Atomic .verify-source.lock persistence
 │   ├── fs/                    # Node.js filesystem adapters for imports & checkpoints
-│   └── cli.ts                 # CLI entry point (check, state, export, verify-source, audit, report, dismiss)
+│   ├── lsp/                   # Zero-dependency stdio JSON-RPC 2.0 Language Server
+│   └── cli.ts                 # CLI entry point (check, state, export, verify-source, audit, report, dismiss, lsp)
 ├── tests/
 │   ├── compiler.test.ts       # Purity guard, type/epistemic/law/time-loop/checkpoint tests
 │   ├── auditor_and_fidelity.test.ts # Surgical hashing, mocked Decisions API, lockfiles & Fountain round-trip

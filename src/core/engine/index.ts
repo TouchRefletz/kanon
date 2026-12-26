@@ -77,6 +77,7 @@ import {
   type ExecutionResult,
   type MainSceneEntry,
   type PendingDialogueDraft,
+  type RecountReport,
   type SavedCheckpoint,
   type SceneDialogueRecord,
   type SceneOverrideEntry,
@@ -92,6 +93,8 @@ export {
   EvalRuntimeError,
   type ExecuteOptions,
   type ExecutionResult,
+  type RecountContradiction,
+  type RecountReport,
   type TraceContext,
   type VacuityTracker,
 } from "./types.js";
@@ -307,6 +310,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
   }
 
   const snapshots: Snapshot[] = [initSnap];
+  const recountReports: RecountReport[] = [];
   const mainSnapshots: Snapshot[] = [initSnap];
   const mainSnapshotSceneIndices: number[] = [0];
   const mainSceneEntries: MainSceneEntry[] = [];
@@ -713,7 +717,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
   for (let sceneIdx = 0; sceneIdx < program.scenes.length; sceneIdx++) {
     const scene = program.scenes[sceneIdx]!;
     const isIsolatedTimeline = scene.timeline !== "main";
-    const timelineTag: "flashback" | "flashforward" | undefined =
+    const timelineTag: "flashback" | "flashforward" | "recount" | undefined =
       scene.timeline === "main" ? undefined : scene.timeline;
     const isTargetScene = sceneIdx >= targetStartSceneIndex;
     const baseSnap = isIsolatedTimeline && scene.fromInitial ? initSnap : prevSnap;
@@ -2133,6 +2137,21 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     auditItems.push(...sceneAuditItems);
 
     snapshots.push(currSnap);
+    if (scene.timeline === "recount" && isTargetScene) {
+      const diffEntries = computeSnapshotDiff(prevSnap, currSnap).filter(
+        (d) => d.path !== "sceneName",
+      );
+      recountReports.push({
+        scene: scene.name,
+        witness: scene.recountBy?.name ?? "unknown",
+        baseScene: prevSnap.sceneName,
+        contradictions: diffEntries.map((d) => ({
+          path: d.path,
+          recountValue: d.after,
+          canonValue: d.before,
+        })),
+      });
+    }
     if (!isIsolatedTimeline) {
       eagerLatchOnceExprs(currSnap, sceneIdx, mainOnceLatches);
       mainSnapshots.push(currSnap);
@@ -2279,5 +2298,6 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     auditPayload: finalizeAuditPayload(program.file, auditItems),
     diagnostics,
     finalState,
+    ...(recountReports.length > 0 ? { recountReports } : {}),
   };
 }

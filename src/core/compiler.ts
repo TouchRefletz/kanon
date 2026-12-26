@@ -2,7 +2,7 @@ import type { AuditPayload } from "./auditPayload.js";
 import type { ContinuesDecl, Declaration, ImportDecl, Program, SceneDecl } from "./ast.js";
 import { check, type CheckedProgram, type EntityActiveFromScene, type Snapshot } from "./checker.js";
 import type { Diagnostic } from "./diagnostics.js";
-import { execute, type ExecuteOptions } from "./engine.js";
+import { execute, type ExecuteOptions, type RecountReport } from "./engine.js";
 import { tokenize } from "./lexer.js";
 import {
   ModuleResolutionError,
@@ -43,6 +43,7 @@ export interface CompileResult {
   snapshots: Snapshot[];
   auditPayload: AuditPayload | null;
   finalState: KanonStateCheckpoint | null;
+  recountReports?: RecountReport[];
   sourcesByFile: Record<string, string>;
   targetStartSceneIndex: number;
 }
@@ -143,6 +144,9 @@ export function compileKanon(
       snapshots: execRes.snapshots,
       auditPayload: execRes.auditPayload,
       finalState: execRes.finalState,
+      ...(execRes.recountReports && execRes.recountReports.length > 0
+        ? { recountReports: execRes.recountReports }
+        : {}),
       sourcesByFile,
       targetStartSceneIndex: 0,
     };
@@ -544,6 +548,9 @@ export function compileKanon(
     snapshots: execRes.snapshots,
     auditPayload: execRes.auditPayload,
     finalState: execRes.finalState,
+    ...(execRes.recountReports && execRes.recountReports.length > 0
+      ? { recountReports: execRes.recountReports }
+      : {}),
     sourcesByFile,
     targetStartSceneIndex,
   };
@@ -562,7 +569,8 @@ export * from "./stateCheckpoint.js";
 export * from "./sourceParser.js";
 export * from "./verifySource.js";
 export * from "./fountainExport.js";
-export type { ExecuteOptions } from "./engine.js";
+export * from "./lspService.js";
+export type { ExecuteOptions, RecountContradiction, RecountReport } from "./engine.js";
 export { BUILTIN_LAWS, isBuiltInLaw } from "./checker.js";
 export type {
   Snapshot,

@@ -379,7 +379,7 @@ export type SceneStmt =
   | ActionStmt
   | DialogueStmt;
 
-export type SceneTimeline = "main" | "flashback" | "flashforward";
+export type SceneTimeline = "main" | "flashback" | "flashforward" | "recount";
 
 export interface SourceAnchorNode {
   startLine: number;
@@ -392,6 +392,7 @@ export interface SceneDecl {
   name: string;
   nameSpan: Span;
   timeline: SceneTimeline;
+  recountBy?: IdentNode;
   fromInitial?: boolean;
   fromInitialSpan?: Span;
   atLocation?: IdentNode;

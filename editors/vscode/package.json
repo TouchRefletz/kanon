@@ -1,0 +1,53 @@
+{
+  "name": "kanon-vscode",
+  "displayName": "Kanon Language Support",
+  "description": "Syntax highlighting, live diagnostics, autocomplete, go-to-definition, and compiled-state hover for Kanon (.kn).",
+  "version": "0.8.0",
+  "publisher": "kanon",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:kanon"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "kanon",
+        "aliases": [
+          "Kanon",
+          "kanon"
+        ],
+        "extensions": [
+          ".kn"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "kanon",
+        "scopeName": "source.kanon",
+        "path": "./syntaxes/kanon.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Kanon",
+      "properties": {
+        "kanon.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Absolute path to Kanon's dist/cli.js. Leave empty to resolve ./dist/cli.js from the workspace or global `kanon` binary."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

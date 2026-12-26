@@ -28,11 +28,25 @@ import type {
 } from "../stateCheckpoint.js";
 import type { EpistemicState, RuntimeValue } from "../types.js";
 
+export interface RecountContradiction {
+  path: string;
+  recountValue: unknown;
+  canonValue: unknown;
+}
+
+export interface RecountReport {
+  scene: string;
+  witness: string;
+  baseScene: string;
+  contradictions: RecountContradiction[];
+}
+
 export interface ExecutionResult {
   snapshots: Snapshot[];
   auditPayload: AuditPayload;
   diagnostics: Diagnostic[];
   finalState: KanonStateCheckpoint;
+  recountReports?: RecountReport[];
 }
 
 export interface ExecuteOptions {
@@ -97,7 +111,7 @@ export interface TraceContext {
 
 export interface PendingDialogueDraft {
   scene: string;
-  timeline?: "flashback" | "flashforward";
+  timeline?: "flashback" | "flashforward" | "recount";
   meta: CharacterMeta;
   speakerStateSnapshot: AuditDialogueItem["speaker"];
   activePersona?: string;
@@ -184,7 +198,7 @@ export interface StmtExecContext {
   scene: SceneDecl;
   sceneIdx: number;
   isIsolatedTimeline: boolean;
-  timelineTag: "flashback" | "flashforward" | undefined;
+  timelineTag: "flashback" | "flashforward" | "recount" | undefined;
   isTargetScene: boolean;
   blameMap: Map<string, { span: Span; sceneIndex: number }>;
   initSnap: Snapshot;

@@ -75,12 +75,30 @@ export function validateScenes(
         hint: "Start line must be >= 1 and end line must be >= start line.",
       });
     }
+    if (scene.timeline === "recount" && scene.recountBy) {
+      const wSym = symbols.get(scene.recountBy.name);
+      if (!wSym) {
+        diagnostics.push({
+          code: "UndefinedSymbolError",
+          severity: "error",
+          message: `Undefined witness '${scene.recountBy.name}' on recount scene "${scene.name}".`,
+          span: scene.recountBy.span,
+        });
+      } else if (wSym.kind !== "Character" && wSym.kind !== "Persona") {
+        diagnostics.push({
+          code: "TypeMismatchError",
+          severity: "error",
+          message: `Recount witness '${scene.recountBy.name}' must be a Character or Persona, got ${wSym.kind}.`,
+          span: scene.recountBy.span,
+        });
+      }
+    }
     if (scene.timeline === "main") {
       if (scene.fromInitial) {
         diagnostics.push({
           code: "TemporalContextError",
           severity: "error",
-          message: `'from initial' is only allowed on 'flashback' or 'flashforward' scenes, not scene "${scene.name}".`,
+          message: `'from initial' is only allowed on 'flashback', 'flashforward', or 'recount' scenes, not scene "${scene.name}".`,
           span: scene.fromInitialSpan ?? scene.nameSpan,
         });
       }
@@ -88,7 +106,7 @@ export function validateScenes(
         diagnostics.push({
           code: "TemporalContextError",
           severity: "error",
-          message: `'at <Location>' is only allowed on 'flashback' or 'flashforward' scenes, not scene "${scene.name}".`,
+          message: `'at <Location>' is only allowed on 'flashback', 'flashforward', or 'recount' scenes, not scene "${scene.name}".`,
           span: scene.atLocation.span,
         });
       }
@@ -96,7 +114,7 @@ export function validateScenes(
         diagnostics.push({
           code: "TemporalContextError",
           severity: "error",
-          message: `'with [...]' is only allowed on 'flashback' or 'flashforward' scenes, not scene "${scene.name}".`,
+          message: `'with [...]' is only allowed on 'flashback', 'flashforward', or 'recount' scenes, not scene "${scene.name}".`,
           span: scene.presentSpan ?? scene.nameSpan,
         });
       }

@@ -160,7 +160,15 @@ If the dismissed line or its relevant canon state later changes, the hash change
 
 ---
 
-## 5. Recommended CI / Episode Loop
+## 5. Editor Integration (`kanon lsp`)
+
+Kanon ships a zero-dependency Language Server speaking JSON-RPC 2.0 over stdio (`node dist/cli.js lsp`), providing live diagnostics, contextual autocomplete (including dot-completion for `world.`, characters, items, and facts), cross-file go-to-definition, and hover showing compiled state at the scene under your cursor.
+
+See [`editors/vscode/README.md`](../editors/vscode/README.md) for VS Code and Neovim setup.
+
+---
+
+## 6. Recommended CI / Episode Loop
 
 1. `kanon check <ep.kn> --strict` — fix all hard errors and unexpected warnings.
 2. `kanon verify-source <ep.kn> --source <src> --deterministic-only` — confirm dialogues, speakers, and anchors align.

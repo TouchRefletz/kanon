@@ -194,6 +194,11 @@ flashback scene "Vault_Blueprint" from initial at Office with [Elena] @source L5
 flashforward scene "Dawn_Aftermath" from initial at Vault with [Elena] {
   // ...
 }
+
+recount scene "Witness_Version" by Marcus {
+  // Subjective witness account — isolated from main canon.
+  // Compiler emits a structured diff of every divergence from objective canon.
+}
 ```
 
 `@source L<start>-L<end>` (or `@source L<line>`) links a scene to exact 1-based line numbers in a `.md` or `.fountain` source file for `kanon verify-source`.

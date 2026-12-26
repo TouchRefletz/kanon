@@ -268,7 +268,9 @@ export function exportToFountain(
         ? "FLASHBACK - "
         : scene.timeline === "flashforward"
           ? "FLASHFORWARD - "
-          : "";
+          : scene.timeline === "recount"
+            ? `RECOUNT${scene.recountBy ? ` (BY ${humanizeUpper(scene.recountBy.name)})` : ""} - `
+            : "";
     const primaryLoc = detectPrimaryLocation(checked, scene, charLocations);
     const sceneHeading =
       primaryLoc !== null

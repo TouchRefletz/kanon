@@ -332,7 +332,9 @@ export function buildDecisionsRequestWithMaps(
         ? " Note: this is an isolated FLASHFORWARD teaser scene — jumping ahead in time without showing the intervening travel or setup is expected narrative structure; only flag contradictions internal to the teaser."
         : item.timeline === "flashback"
           ? " Note: this is an isolated FLASHBACK scene — jumping back in time without showing the transition from the present is expected narrative structure; only flag contradictions internal to the flashback."
-          : "";
+          : item.timeline === "recount"
+            ? " Note: this is a subjective RECOUNT scene narrated by a witness — it may intentionally diverge from objective canon without altering the main timeline."
+            : "";
     questions["verdict"] = {
       type: "choice",
       instructions:

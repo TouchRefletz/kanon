@@ -37,7 +37,7 @@ export interface AuditOverrideItem {
   id: string;
   kind: "override";
   scene: string;
-  timeline?: "flashback" | "flashforward";
+  timeline?: "flashback" | "flashforward" | "recount";
   permanent: boolean;
   lawId: string;
   lawRule: string;
@@ -95,7 +95,7 @@ export interface AuditSceneItem {
   id: string;
   kind: "scene";
   scene: string;
-  timeline?: "flashback" | "flashforward";
+  timeline?: "flashback" | "flashforward" | "recount";
   span: Span;
   participants: SceneParticipantSummary[];
   arrivals: SceneArrivalSummary[];
@@ -125,7 +125,7 @@ export interface AuditDialogueItem {
   id: string;
   kind: "dialogue";
   scene: string;
-  timeline?: "flashback" | "flashforward";
+  timeline?: "flashback" | "flashforward" | "recount";
   speaker: {
     id: string;
     name: string;
@@ -639,7 +639,7 @@ export function extractVisibleEntities(item: AuditItem): Set<string> {
 
 export function buildOverridePrompt(params: {
   scene: string;
-  timeline?: "flashback" | "flashforward";
+  timeline?: "flashback" | "flashforward" | "recount";
   permanent: boolean;
   lawId: string;
   lawRule: string;
@@ -699,7 +699,7 @@ export function buildOverridePrompt(params: {
 
 export function buildDialoguePrompt(params: {
   scene: string;
-  timeline?: "flashback" | "flashforward";
+  timeline?: "flashback" | "flashforward" | "recount";
   speaker: CharacterMeta;
   speakerState: AuditDialogueItem["speaker"];
   activePersona?: string;
@@ -828,7 +828,7 @@ export function buildDialoguePrompt(params: {
 
 export function buildScenePrompt(params: {
   scene: string;
-  timeline?: "flashback" | "flashforward";
+  timeline?: "flashback" | "flashforward" | "recount";
   participants: SceneParticipantSummary[];
   arrivals: SceneArrivalSummary[];
   stateDiff: StateChange[];

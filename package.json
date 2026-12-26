@@ -1,6 +1,6 @@
 {
   "name": "kanon",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Deterministic narrative continuity verification language (.kn) and semantic screenplay auditor",
   "type": "module",
   "license": "MIT",
@@ -14,6 +14,7 @@
     "dist",
     "assets",
     "docs",
+    "editors",
     "README.md",
     "LICENSE"
   ],
@@ -38,7 +39,7 @@
   },
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && tsc -p tsconfig.test.json && node --test .test-dist/compiler.test.js .test-dist/auditor_and_fidelity.test.js .test-dist/cli_and_examples.test.js",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test .test-dist/compiler.test.js .test-dist/auditor_and_fidelity.test.js .test-dist/cli_and_examples.test.js .test-dist/lsp_and_recount.test.js",
     "kanon": "node dist/cli.js"
   },
   "devDependencies": {

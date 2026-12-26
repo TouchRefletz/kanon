@@ -63,8 +63,9 @@ import {
 } from "./core/report.js";
 import { createFsModuleResolver } from "./fs/moduleResolverFs.js";
 import { readStateCheckpointFromDisk } from "./fs/stateFs.js";
+import { startLspServer } from "./lsp/server.js";
 
-const VERSION = "0.7.1";
+const VERSION = "0.8.0";
 
 const ANSI = {
   reset: "\x1b[0m",
@@ -91,6 +92,7 @@ Usage:
   kanon report <dir> [--format md|json] [--json] [--out <path>] [--top <N>] [--lock-mode <mode>] [--audit-scope <mode>] [--max-facts <n>]
   kanon dismiss <file.kn> <item-id> --reason "<text>" [--lock <path>] [--lock-mode <mode>] [--from-state <path>] [--finale] [--audit-scope <mode>] [--max-facts <n>]
   kanon verify-source <file.kn> --source <roteiro.md|roteiro.fountain> [options]
+  kanon lsp
   kanon --help
   kanon --version
 
@@ -98,6 +100,7 @@ Commands:
   check    Lex, parse, type-check, and execute scenes deterministically (accepts a file or directory).
   state    Export compiled canon state as a Markdown writer dossier (default) or kanon.state.v1 JSON checkpoint.
   export   Export compiled episode scenes deterministically to Fountain (.fountain) screenplay format (0 tokens).
+  lsp      Start the zero-dependency Kanon Language Server (JSON-RPC 2.0 over stdio).
   audit    Build the semantic audit payload and run Gemini Decisions auditing (default, 0 output tokens).
            Reads GEMINI_API_KEYS (comma-separated pool) with fallback to GEMINI_API_KEY.
            Options:
@@ -483,10 +486,15 @@ async function main(): Promise<number> {
     command !== "audit" &&
     command !== "report" &&
     command !== "dismiss" &&
-    command !== "verify-source"
+    command !== "verify-source" &&
+    command !== "lsp"
   ) {
     console.error(`error: unknown command '${command}'. Run 'kanon --help' for usage.`);
     return 1;
+  }
+
+  if (command === "lsp") {
+    return await startLspServer(VERSION);
   }
 
   const noColorEnv = process.env["NO_COLOR"];
@@ -1692,6 +1700,9 @@ async function main(): Promise<number> {
             file: result.file,
             diagnostics: result.diagnostics,
             summary: result.summary,
+            ...(result.recountReports && result.recountReports.length > 0
+              ? { recountReports: result.recountReports }
+              : {}),
           },
           null,
           2,
@@ -1702,6 +1713,25 @@ async function main(): Promise<number> {
 
     for (const diag of result.diagnostics) {
       console.log(formatDiagnosticAnsi(diag, result.sourcesByFile, useColor));
+      console.log();
+    }
+
+    if (result.recountReports && result.recountReports.length > 0) {
+      for (const rr of result.recountReports) {
+        const n = rr.contradictions.length;
+        const label = n === 1 ? "divergence" : "divergences";
+        console.log(
+          `${paint("RECOUNT", ANSI.bold + ANSI.cyan, useColor)} "${rr.scene}" (by ${rr.witness}) vs ${rr.baseScene}: ${n} ${label}`,
+        );
+        for (const c of rr.contradictions.slice(0, 5)) {
+          console.log(
+            `  - ${c.path}: recount=${JSON.stringify(c.recountValue)} | canon=${JSON.stringify(c.canonValue)}`,
+          );
+        }
+        if (n > 5) {
+          console.log(`  - ... and ${n - 5} more`);
+        }
+      }
       console.log();
     }
 
@@ -1729,6 +1759,9 @@ async function main(): Promise<number> {
             file: result.file,
             diagnostics: result.diagnostics,
             summary: result.summary,
+            ...(result.recountReports && result.recountReports.length > 0
+              ? { recountReports: result.recountReports }
+              : {}),
           },
           null,
           2,
