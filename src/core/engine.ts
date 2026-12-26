@@ -2075,6 +2075,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
   };
 
   const emittedPendingLaws = new Set<string>();
+  const emittedSeriesFinaleErrors = new Set<string>();
   const openSeriesObligationsMap = new Map<string, SerializedSeriesObligation>();
   const makeObligationKey = (lawId: string, bindings?: Record<string, RuntimeValue>): string => {
     if (!bindings || Object.keys(bindings).length === 0) return lawId;
@@ -5497,10 +5498,10 @@ function exprUsesPrevPersona(expr: Expr, charId: string): boolean {
           evaluateExpr(law.rule, program, initSnap, initSnap, undefined, tracker, ctx0),
         );
         if (!holds0) {
-          let holdsOptimistic0 = false;
-          if (law.scope === "series" && !finale) {
+          let openFuture0 = false;
+          if (law.scope === "series") {
             try {
-              holdsOptimistic0 = Boolean(
+              openFuture0 = Boolean(
                 evaluateExpr(law.rule, program, initSnap, initSnap, undefined, tracker, {
                   ...ctx0,
                   optimisticOpenFuture: true,
@@ -5521,6 +5522,7 @@ function exprUsesPrevPersona(expr: Expr, charId: string): boolean {
               throw optErr;
             }
           }
+          const holdsOptimistic0 = openFuture0 && !finale;
           const explanation = explainFailure(law.rule, program, initSnap, initSnap, undefined, ctx0);
           const kindLabel = law.isAxiom ? "axiom" : "law";
           if (holdsOptimistic0) {
@@ -5554,17 +5556,31 @@ function exprUsesPrevPersona(expr: Expr, charId: string): boolean {
               });
             }
           } else {
-            diagnostics.push({
-              code: law.isAxiom ? "AxiomViolationError" : "LawViolationError",
-              severity: "error",
-              message: `Initial state violates temporal ${kindLabel} '${law.id}': ${law.ruleSource}`,
-              span: law.span,
-              ...(Object.keys(explanation.counterexample).length > 0
-                ? { counterexample: explanation.counterexample }
-                : {}),
-              ...(explanation.trace.length > 0 ? { trace: explanation.trace } : {}),
-              hint: "Ensure this temporal obligation is fulfilled before the end of the script.",
-            });
+            let skipDuplicate = false;
+            if (law.scope === "series" && finale && openFuture0) {
+              const obBindings = Object.keys(explanation.counterexample).length > 0
+                ? cloneRecord(explanation.counterexample)
+                : undefined;
+              const obKey = makeObligationKey(law.id, obBindings);
+              if (emittedSeriesFinaleErrors.has(obKey)) {
+                skipDuplicate = true;
+              } else {
+                emittedSeriesFinaleErrors.add(obKey);
+              }
+            }
+            if (!skipDuplicate) {
+              diagnostics.push({
+                code: law.isAxiom ? "AxiomViolationError" : "LawViolationError",
+                severity: "error",
+                message: `Initial state violates temporal ${kindLabel} '${law.id}': ${law.ruleSource}`,
+                span: law.span,
+                ...(Object.keys(explanation.counterexample).length > 0
+                  ? { counterexample: explanation.counterexample }
+                  : {}),
+                ...(explanation.trace.length > 0 ? { trace: explanation.trace } : {}),
+                hint: "Ensure this temporal obligation is fulfilled before the end of the script.",
+              });
+            }
           }
         }
       } catch (err) {
@@ -5623,10 +5639,10 @@ function exprUsesPrevPersona(expr: Expr, charId: string): boolean {
       }
 
       if (!holds) {
-        let holdsOptimistic = false;
-        if (law.scope === "series" && !finale) {
+        let openFuture = false;
+        if (law.scope === "series") {
           try {
-            holdsOptimistic = Boolean(
+            openFuture = Boolean(
               evaluateExpr(law.rule, program, sPrev, sCurr, undefined, tracker, {
                 ...ctxT,
                 optimisticOpenFuture: true,
@@ -5647,6 +5663,7 @@ function exprUsesPrevPersona(expr: Expr, charId: string): boolean {
             throw optErr;
           }
         }
+        const holdsOptimistic = openFuture && !finale;
         const explanation = explainFailure(law.rule, program, sPrev, sCurr, undefined, ctxT);
         const primarySpan = resolveBlameSpan(explanation.touchedPaths, sceneIdx, scene.nameSpan);
         const ov = sceneOverridesByScene[sceneIdx]!.get(law.id);
@@ -5690,6 +5707,14 @@ function exprUsesPrevPersona(expr: Expr, charId: string): boolean {
           continue;
         }
         if (law.isAxiom) {
+          if (law.scope === "series" && finale && openFuture) {
+            const obBindings = Object.keys(explanation.counterexample).length > 0
+              ? cloneRecord(explanation.counterexample)
+              : undefined;
+            const obKey = makeObligationKey(law.id, obBindings);
+            if (emittedSeriesFinaleErrors.has(obKey)) continue;
+            emittedSeriesFinaleErrors.add(obKey);
+          }
           diagnostics.push({
             code: "AxiomViolationError",
             severity: "error",
@@ -5709,6 +5734,14 @@ function exprUsesPrevPersona(expr: Expr, charId: string): boolean {
           });
         } else {
           if (!ov) {
+            if (law.scope === "series" && finale && openFuture) {
+              const obBindings = Object.keys(explanation.counterexample).length > 0
+                ? cloneRecord(explanation.counterexample)
+                : undefined;
+              const obKey = makeObligationKey(law.id, obBindings);
+              if (emittedSeriesFinaleErrors.has(obKey)) continue;
+              emittedSeriesFinaleErrors.add(obKey);
+            }
             diagnostics.push({
               code: "LawViolationError",
               severity: "error",
@@ -5977,6 +6010,10 @@ function exprUsesPrevPersona(expr: Expr, charId: string): boolean {
         ob.remainingSteps !== undefined && newMainSteps >= ob.remainingSteps;
       const obKey = makeObligationKey(law.id, ob.bindings);
       if (finale || budgetExpired) {
+        if (finale && !budgetExpired) {
+          if (emittedSeriesFinaleErrors.has(obKey)) continue;
+          emittedSeriesFinaleErrors.add(obKey);
+        }
         diagnostics.push({
           code: law.isAxiom ? "AxiomViolationError" : "LawViolationError",
           severity: "error",

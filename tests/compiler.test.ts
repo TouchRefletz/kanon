@@ -422,4 +422,60 @@ describe("Kanon Compiler & Runtime", () => {
       ep2.diagnostics.some((d) => d.code === "TransientLocationResetWarning"),
     );
   });
+
+  it("deduplicates unfulfilled on-series eventually() errors under --finale", () => {
+    // 1. Unconditional eventually() across 3 scenes -> exactly 1 error (not 4)
+    const uncond = compileKanon(
+      `
+      world { var sent: Bool = false }
+      law MustSend on series {
+        rule = eventually(world.sent)
+      }
+      scene "S1" {}
+      scene "S2" {}
+      scene "S3" {}
+      `,
+      "uncond_series.kn",
+      { finale: true },
+    );
+    assert.equal(uncond.ok, false);
+    const uncondErrors = uncond.diagnostics.filter((d) => d.code === "LawViolationError");
+    assert.equal(uncondErrors.length, 1, JSON.stringify(uncondErrors, null, 2));
+
+    // 2. Conditional implication across 3 scenes -> exactly 1 error (not 3)
+    const condSrc = `
+      world { var planted: Bool = false, var fired: Bool = false }
+      law Payoff on series {
+        rule = world.planted implies eventually(world.fired)
+      }
+      scene "S1" { set world.planted = true }
+      scene "S2" {}
+      scene "S3" {}
+    `;
+    const condFinale = compileKanon(condSrc, "cond_series.kn", { finale: true });
+    assert.equal(condFinale.ok, false);
+    const condErrors = condFinale.diagnostics.filter((d) => d.code === "LawViolationError");
+    assert.equal(condErrors.length, 1, JSON.stringify(condErrors, null, 2));
+
+    // 3. Carried checkpoint obligation -> exactly 1 error (not 2)
+    const ep1Open = compileKanon(condSrc, "ep01_open.kn");
+    assert.equal(ep1Open.ok, true, JSON.stringify(ep1Open.diagnostics));
+    const cp = parseStateCheckpoint(serializeStateCheckpoint(ep1Open.finalState!));
+
+    const ep2Finale = compileKanon(
+      `
+      world { var planted: Bool = false, var fired: Bool = false }
+      law Payoff on series {
+        rule = world.planted implies eventually(world.fired)
+      }
+      scene "Ep2_S1" {}
+      scene "Ep2_S2" {}
+      `,
+      "ep02_finale.kn",
+      { initialState: cp, finale: true },
+    );
+    assert.equal(ep2Finale.ok, false);
+    const carriedErrors = ep2Finale.diagnostics.filter((d) => d.code === "LawViolationError");
+    assert.equal(carriedErrors.length, 1, JSON.stringify(carriedErrors, null, 2));
+  });
 });
