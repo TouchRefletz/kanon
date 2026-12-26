@@ -2,6 +2,7 @@ import {
   type CharacterDecl,
   type Expr,
   type FactDecl,
+  type FactionDecl,
   type FieldDeclNode,
   type ItemDecl,
   type LawDecl,
@@ -9,6 +10,8 @@ import {
   type PersonaDecl,
   type PredDecl,
   type Program,
+  type RelationDecl,
+  type ResourceDecl,
   type SceneDecl,
   type TraitDecl,
   type TypeAnnotationNode,
@@ -47,6 +50,7 @@ import {
   type CheckerContext,
   evaluateStaticLiteral,
   type FactInfo,
+  type FactionInfo,
   isBuiltInLaw,
   type ItemMeta,
   type ItemSchema,
@@ -54,6 +58,8 @@ import {
   type LawInfo,
   type PersonaMeta,
   type PredInfo,
+  type RelationInfo,
+  type ResourceInfo,
   type ScopeEntry,
   suggestClosest,
   type SymbolEntry,
@@ -106,6 +112,16 @@ export function createCheckerContext(program: Program): CheckerContext {
       });
       return false;
     }
+    if (kind === "Pred" && name === "in_faction") {
+      diagnostics.push({
+        code: "ReservedSymbolError",
+        severity: "error",
+        message: `Cannot declare predicate 'in_faction': 'in_faction' is a reserved built-in predicate.`,
+        span,
+        hint: "Use in_faction(character, Faction) directly to check faction membership.",
+      });
+      return false;
+    }
     const existing = symbols.get(name);
     if (existing) {
       diagnostics.push({
@@ -127,6 +143,9 @@ export function createCheckerContext(program: Program): CheckerContext {
   };
 
   const locationDecls: LocationDecl[] = [];
+  const relationDecls: RelationDecl[] = [];
+  const factionDecls: FactionDecl[] = [];
+  const resourceDecls: ResourceDecl[] = [];
   const factDecls: FactDecl[] = [];
   const personaDecls: PersonaDecl[] = [];
   const traitDecls: TraitDecl[] = [];
@@ -142,6 +161,10 @@ export function createCheckerContext(program: Program): CheckerContext {
   const ephemeralLocations = new Set<string>();
   const locationAdjacency: Record<string, string[]> = {};
   const locationMonitors: Record<string, string[]> = {};
+  const locationTravel: Record<string, Record<string, number>> = {};
+  const relations: Record<string, RelationInfo> = {};
+  const factions: Record<string, FactionInfo> = {};
+  const resources: Record<string, ResourceInfo> = {};
 
   const facts: Record<string, FactInfo> = {};
   const personas: Record<string, PersonaMeta> = {};
@@ -163,6 +186,9 @@ export function createCheckerContext(program: Program): CheckerContext {
   const initialWorld: Record<string, RuntimeValue> = {};
   const initialCharacters: Record<string, CharacterSnapshot> = {};
   const initialItems: Record<string, ItemSnapshot> = {};
+  const initialRelations: Record<string, Record<string, RuntimeValue>> = {};
+  const initialFactions: Record<string, string[]> = {};
+  const initialResources: Record<string, Record<string, number>> = {};
 
   const traitTargetByName = new Map<string, TraitTarget>();
   const declaredEntityTraits = new Map<string, Set<string>>();
@@ -304,6 +330,9 @@ export function createCheckerContext(program: Program): CheckerContext {
     diagnostics,
     symbols,
     locationDecls,
+    relationDecls,
+    factionDecls,
+    resourceDecls,
     factDecls,
     personaDecls,
     traitDecls,
@@ -318,6 +347,10 @@ export function createCheckerContext(program: Program): CheckerContext {
     ephemeralLocations,
     locationAdjacency,
     locationMonitors,
+    locationTravel,
+    relations,
+    factions,
+    resources,
     facts,
     personas,
     initialKnowledgeSpans,
@@ -337,6 +370,9 @@ export function createCheckerContext(program: Program): CheckerContext {
     initialWorld,
     initialCharacters,
     initialItems,
+    initialRelations,
+    initialFactions,
+    initialResources,
     traitTargetByName,
     declaredEntityTraits,
     emptyScope,
@@ -355,6 +391,9 @@ export function collectSymbols(ctx: CheckerContext): void {
     program,
     diagnostics,
     locationDecls,
+    relationDecls,
+    factionDecls,
+    resourceDecls,
     factDecls,
     personaDecls,
     traitDecls,
@@ -378,6 +417,21 @@ export function collectSymbols(ctx: CheckerContext): void {
       case "LocationDecl":
         if (registerSymbol("Location", decl.id.name, decl.id.span)) {
           locationDecls.push(decl);
+        }
+        break;
+      case "RelationDecl":
+        if (registerSymbol("Relation", decl.id.name, decl.id.span)) {
+          relationDecls.push(decl);
+        }
+        break;
+      case "FactionDecl":
+        if (registerSymbol("Faction", decl.id.name, decl.id.span)) {
+          factionDecls.push(decl);
+        }
+        break;
+      case "ResourceDecl":
+        if (registerSymbol("Resource", decl.id.name, decl.id.span)) {
+          resourceDecls.push(decl);
         }
         break;
       case "FactDecl":
@@ -484,6 +538,9 @@ export function validateDeclarations(ctx: CheckerContext): void {
     diagnostics,
     symbols,
     locationDecls,
+    relationDecls,
+    factionDecls,
+    resourceDecls,
     factDecls,
     personaDecls,
     traitDecls,
@@ -494,6 +551,10 @@ export function validateDeclarations(ctx: CheckerContext): void {
     ephemeralLocations,
     locationAdjacency,
     locationMonitors,
+    locationTravel,
+    relations,
+    factions,
+    resources,
     facts,
     personas,
     initialKnowledgeSpans,
@@ -509,6 +570,9 @@ export function validateDeclarations(ctx: CheckerContext): void {
     initialWorld,
     initialCharacters,
     initialItems,
+    initialRelations,
+    initialFactions,
+    initialResources,
     traitTargetByName,
     declaredEntityTraits,
     emptyScope,
@@ -525,6 +589,7 @@ export function validateDeclarations(ctx: CheckerContext): void {
   for (const loc of locations) {
     setOwn(locationAdjacency, loc, []);
     setOwn(locationMonitors, loc, []);
+    setOwn(locationTravel, loc, {});
   }
   const addAdjEdge = (a: string, b: string): void => {
     const listA = getOwn(locationAdjacency, a);
@@ -625,6 +690,64 @@ export function validateDeclarations(ctx: CheckerContext): void {
         continue;
       }
       addMonitorEdge(decl.id.name, ref.name);
+    }
+
+    if (decl.travel) {
+      const seenTravel = new Map<string, Span>();
+      for (const edge of decl.travel) {
+        if (edge.target.name === decl.id.name) {
+          diagnostics.push({
+            code: "TypeMismatchError",
+            severity: "error",
+            message: `Location '${decl.id.name}' cannot declare a travel time to itself.`,
+            span: edge.target.span,
+          });
+          continue;
+        }
+        const prevSpan = seenTravel.get(edge.target.name);
+        if (prevSpan) {
+          diagnostics.push({
+            code: "DuplicateSymbolError",
+            severity: "error",
+            message: `Duplicate travel edge to '${edge.target.name}' on location '${decl.id.name}'.`,
+            span: edge.target.span,
+            related: [{ message: `Previous entry for '${edge.target.name}' is here.`, span: prevSpan }],
+          });
+          continue;
+        }
+        seenTravel.set(edge.target.name, edge.target.span);
+        const sym = symbols.get(edge.target.name);
+        if (!sym) {
+          diagnostics.push({
+            code: "UndefinedSymbolError",
+            severity: "error",
+            message: `Undefined travel destination '${edge.target.name}' on location '${decl.id.name}'.`,
+            span: edge.target.span,
+          });
+          continue;
+        }
+        if (sym.kind !== "Location") {
+          diagnostics.push({
+            code: "TypeMismatchError",
+            severity: "error",
+            message: `Travel destination '${edge.target.name}' on location '${decl.id.name}' must be a Location, got ${sym.kind}.`,
+            span: edge.target.span,
+          });
+          continue;
+        }
+        const fromMap = getOwn(locationTravel, decl.id.name)!;
+        setOwn(fromMap, edge.target.name, edge.durationMinutes);
+      }
+    }
+  }
+
+  // Symmetrically fill missing reverse travel edges (preserve explicit directional overrides)
+  for (const [fromLoc, edges] of Object.entries(locationTravel)) {
+    for (const [toLoc, mins] of Object.entries(edges)) {
+      const revMap = getOwn(locationTravel, toLoc);
+      if (revMap && !hasOwn(revMap, fromLoc)) {
+        setOwn(revMap, fromLoc, mins);
+      }
     }
   }
 
@@ -2065,6 +2188,161 @@ export function validateDeclarations(ctx: CheckerContext): void {
     if (it.container !== null) {
       it.location = resolveInitialContainerLoc(itemId);
     }
+  }
+
+  // Validate relations
+  for (const rd of ctx.relationDecls) {
+    const valType = resolveTypeAnnotation(rd.valueType);
+    if (!valType) continue;
+    if (
+      valType.kind !== "Primitive" ||
+      (valType.name !== "Int" &&
+        valType.name !== "Float" &&
+        valType.name !== "Bool" &&
+        valType.name !== "String")
+    ) {
+      diagnostics.push({
+        code: "TypeMismatchError",
+        severity: "error",
+        message: `Relation '${rd.id.name}' type must be Int, Float, Bool, or String (got '${typeToString(valType)}').`,
+        span: rd.valueType.span,
+      });
+      continue;
+    }
+    const defLit = evaluateStaticLiteral(rd.defaultValue, symbols);
+    if (!defLit || !isAssignable(valType, defLit.type)) {
+      diagnostics.push({
+        code: "TypeMismatchError",
+        severity: "error",
+        message: `Default value of relation '${rd.id.name}' must be a literal assignable to '${typeToString(valType)}'.`,
+        span: rd.defaultValue.span,
+      });
+      continue;
+    }
+    setOwn(ctx.relations, rd.id.name, {
+      id: rd.id.name,
+      valueType: valType,
+      defaultValue: defLit.value,
+      symmetric: rd.symmetric,
+      span: rd.span,
+    });
+    const relMap: Record<string, RuntimeValue> = {};
+    for (const entry of rd.initial) {
+      const fromSym = symbols.get(entry.from.name);
+      const toSym = symbols.get(entry.to.name);
+      if (!fromSym || fromSym.kind !== "Character") {
+        diagnostics.push({
+          code: fromSym ? "TypeMismatchError" : "UndefinedSymbolError",
+          severity: "error",
+          message: fromSym
+            ? `Relation '${rd.id.name}' source '${entry.from.name}' must be a Character, got ${fromSym.kind}.`
+            : `Undefined character '${entry.from.name}' in relation '${rd.id.name}'.`,
+          span: entry.from.span,
+        });
+        continue;
+      }
+      if (!toSym || toSym.kind !== "Character") {
+        diagnostics.push({
+          code: toSym ? "TypeMismatchError" : "UndefinedSymbolError",
+          severity: "error",
+          message: toSym
+            ? `Relation '${rd.id.name}' target '${entry.to.name}' must be a Character, got ${toSym.kind}.`
+            : `Undefined character '${entry.to.name}' in relation '${rd.id.name}'.`,
+          span: entry.to.span,
+        });
+        continue;
+      }
+      const lit = evaluateStaticLiteral(entry.value, symbols);
+      if (!lit || !isAssignable(valType, lit.type)) {
+        diagnostics.push({
+          code: "TypeMismatchError",
+          severity: "error",
+          message: `Initial value of relation '${rd.id.name}(${entry.from.name}, ${entry.to.name})' must be a literal assignable to '${typeToString(valType)}'.`,
+          span: entry.value.span,
+        });
+        continue;
+      }
+      setOwn(relMap, `${entry.from.name}->${entry.to.name}`, lit.value);
+      if (rd.symmetric) {
+        setOwn(relMap, `${entry.to.name}->${entry.from.name}`, lit.value);
+      }
+    }
+    setOwn(ctx.initialRelations, rd.id.name, relMap);
+  }
+
+  // Validate factions
+  for (const fd of ctx.factionDecls) {
+    setOwn(ctx.factions, fd.id.name, {
+      id: fd.id.name,
+      description: fd.description?.value ?? "",
+      span: fd.span,
+    });
+    const members: string[] = [];
+    const seen = new Set<string>();
+    for (const m of fd.members) {
+      const sym = symbols.get(m.name);
+      if (!sym || sym.kind !== "Character") {
+        diagnostics.push({
+          code: sym ? "TypeMismatchError" : "UndefinedSymbolError",
+          severity: "error",
+          message: sym
+            ? `Faction '${fd.id.name}' member '${m.name}' must be a Character, got ${sym.kind}.`
+            : `Undefined character '${m.name}' in faction '${fd.id.name}'.`,
+          span: m.span,
+        });
+        continue;
+      }
+      if (!seen.has(m.name)) {
+        seen.add(m.name);
+        members.push(m.name);
+      }
+    }
+    members.sort();
+    setOwn(ctx.initialFactions, fd.id.name, members);
+  }
+
+  // Validate resources
+  for (const resd of ctx.resourceDecls) {
+    if (resd.defaultValue < resd.minValue) {
+      diagnostics.push({
+        code: "InsufficientResourceError",
+        severity: "error",
+        message: `Resource '${resd.id.name}' default (${resd.defaultValue}) cannot be less than min (${resd.minValue}).`,
+        span: resd.span,
+      });
+    }
+    setOwn(ctx.resources, resd.id.name, {
+      id: resd.id.name,
+      defaultValue: resd.defaultValue,
+      minValue: resd.minValue,
+      span: resd.span,
+    });
+    const resMap: Record<string, number> = {};
+    for (const entry of resd.initial) {
+      const sym = symbols.get(entry.owner.name);
+      if (!sym || sym.kind !== "Character") {
+        diagnostics.push({
+          code: sym ? "TypeMismatchError" : "UndefinedSymbolError",
+          severity: "error",
+          message: sym
+            ? `Resource '${resd.id.name}' owner '${entry.owner.name}' must be a Character, got ${sym.kind}.`
+            : `Undefined character '${entry.owner.name}' in resource '${resd.id.name}'.`,
+          span: entry.owner.span,
+        });
+        continue;
+      }
+      if (entry.amount < resd.minValue) {
+        diagnostics.push({
+          code: "InsufficientResourceError",
+          severity: "error",
+          message: `Initial amount (${entry.amount}) of resource '${resd.id.name}' for '${entry.owner.name}' is below min (${resd.minValue}).`,
+          span: entry.span,
+        });
+        continue;
+      }
+      setOwn(resMap, entry.owner.name, entry.amount);
+    }
+    setOwn(ctx.initialResources, resd.id.name, resMap);
   }
 }
 

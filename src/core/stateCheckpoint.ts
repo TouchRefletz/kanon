@@ -236,7 +236,84 @@ function parseSnapshot(raw: unknown, label: string): Snapshot {
     });
   }
 
-  return { sceneName, world, characters, items, factTruths, publicFacts };
+  const rawClock = getOwn(raw, "clockMinutes");
+  let clockMinutes: number | undefined;
+  if (rawClock !== undefined) {
+    if (typeof rawClock !== "number" || !Number.isFinite(rawClock)) {
+      throw new StateCheckpointError(
+        `Invalid checkpoint '${label}.clockMinutes': expected finite number.`,
+      );
+    }
+    clockMinutes = rawClock;
+  }
+
+  let relations: Snapshot["relations"];
+  const rawRelations = getOwn(raw, "relations");
+  if (rawRelations !== undefined) {
+    if (!isPlainObject(rawRelations)) {
+      throw new StateCheckpointError(`Invalid checkpoint '${label}.relations': expected object.`);
+    }
+    relations = {};
+    for (const [relId, mapRaw] of Object.entries(rawRelations)) {
+      setOwn(relations, relId, parseRuntimeRecord(mapRaw, `${label}.relations.${relId}`));
+    }
+  }
+
+  let factions: Snapshot["factions"];
+  const rawFactions = getOwn(raw, "factions");
+  if (rawFactions !== undefined) {
+    if (!isPlainObject(rawFactions)) {
+      throw new StateCheckpointError(`Invalid checkpoint '${label}.factions': expected object.`);
+    }
+    factions = {};
+    for (const [facId, arrRaw] of Object.entries(rawFactions)) {
+      if (!Array.isArray(arrRaw) || arrRaw.some((v) => typeof v !== "string")) {
+        throw new StateCheckpointError(
+          `Invalid checkpoint '${label}.factions.${facId}': expected string array.`,
+        );
+      }
+      setOwn(factions, facId, [...arrRaw]);
+    }
+  }
+
+  let resources: Snapshot["resources"];
+  const rawResources = getOwn(raw, "resources");
+  if (rawResources !== undefined) {
+    if (!isPlainObject(rawResources)) {
+      throw new StateCheckpointError(`Invalid checkpoint '${label}.resources': expected object.`);
+    }
+    resources = {};
+    for (const [resId, mapRaw] of Object.entries(rawResources)) {
+      if (!isPlainObject(mapRaw)) {
+        throw new StateCheckpointError(
+          `Invalid checkpoint '${label}.resources.${resId}': expected object.`,
+        );
+      }
+      const resOut: Record<string, number> = {};
+      for (const [owner, val] of Object.entries(mapRaw)) {
+        if (typeof val !== "number" || !Number.isFinite(val)) {
+          throw new StateCheckpointError(
+            `Invalid checkpoint '${label}.resources.${resId}.${owner}': expected finite number.`,
+          );
+        }
+        setOwn(resOut, owner, val);
+      }
+      setOwn(resources, resId, resOut);
+    }
+  }
+
+  return {
+    sceneName,
+    ...(clockMinutes !== undefined ? { clockMinutes } : {}),
+    world,
+    characters,
+    items,
+    factTruths,
+    publicFacts,
+    ...(relations ? { relations } : {}),
+    ...(factions ? { factions } : {}),
+    ...(resources ? { resources } : {}),
+  };
 }
 
 function parsePermanentOverrides(
@@ -620,6 +697,35 @@ export function formatStateMarkdown(
       }
       const desc = !compact && f.description ? ` — ${sanitizeMd(f.description)}` : "";
       lines.push(`- \`${f.id}\` [${tags.join(", ")}]${desc}`);
+    }
+    lines.push(``);
+  }
+
+  // Relations, factions & resources (v0.8.5+)
+  if (cp.snapshot.relations && Object.keys(cp.snapshot.relations).length > 0) {
+    lines.push(`## Relations`);
+    for (const [relId, pairs] of Object.entries(cp.snapshot.relations).sort(([a], [b]) => a.localeCompare(b))) {
+      const entries = Object.entries(pairs).sort(([a], [b]) => a.localeCompare(b));
+      if (entries.length > 0) {
+        lines.push(`- \`${relId}\`: ${entries.map(([p, v]) => `\`${p}=${JSON.stringify(v)}\``).join(", ")}`);
+      }
+    }
+    lines.push(``);
+  }
+  if (cp.snapshot.factions && Object.keys(cp.snapshot.factions).length > 0) {
+    lines.push(`## Factions`);
+    for (const [facId, members] of Object.entries(cp.snapshot.factions).sort(([a], [b]) => a.localeCompare(b))) {
+      lines.push(`- \`${facId}\`: ${members.length > 0 ? members.map((m) => `\`${m}\``).join(", ") : "(empty)"}`);
+    }
+    lines.push(``);
+  }
+  if (cp.snapshot.resources && Object.keys(cp.snapshot.resources).length > 0) {
+    lines.push(`## Resources`);
+    for (const [resId, balances] of Object.entries(cp.snapshot.resources).sort(([a], [b]) => a.localeCompare(b))) {
+      const entries = Object.entries(balances).sort(([a], [b]) => a.localeCompare(b));
+      if (entries.length > 0) {
+        lines.push(`- \`${resId}\`: ${entries.map(([o, v]) => `\`${o}=${v}\``).join(", ")}`);
+      }
     }
     lines.push(``);
   }

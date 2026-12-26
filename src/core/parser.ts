@@ -11,6 +11,7 @@ import type {
   CharacterStateBlockNode,
   CharacterStateFieldNode,
   CheckpointStmt,
+  ConsumeResourceStmt,
   ContinuesDecl,
   Declaration,
   DestroyStmt,
@@ -19,16 +20,20 @@ import type {
   DialogueThroughNode,
   Expr,
   FactDecl,
+  FactionDecl,
   FieldDeclNode,
   ForgetFactsSpec,
   ForgetStmt,
+  GrantResourceStmt,
   IdentNode,
   ImportDecl,
   InlineOverrideNode,
   ItemDecl,
+  JoinFactionStmt,
   KnowledgeEntryNode,
   LawDecl,
   LearnStmt,
+  LeaveFactionStmt,
   LocationDecl,
   MoveStmt,
   ObserveStmt,
@@ -39,16 +44,23 @@ import type {
   PredParamNode,
   Program,
   QuantifierBinding,
+  RelationDecl,
+  RelationInitialEntry,
   RequiresStmt,
+  ResourceDecl,
+  ResourceInitialEntry,
   RewindKeepSpec,
   RewindStmt,
   SceneDecl,
   SceneStmt,
   SceneTimeline,
+  SetRelationStmt,
   SetStmt,
   SourceAnchorNode,
   TraitDecl,
+  TransferResourceStmt,
   TransferStmt,
+  TravelEdgeNode,
   TypeAnnotationNode,
   UnmaskStmt,
   WorldDecl,
@@ -61,6 +73,34 @@ import type { TraitTarget } from "./types.js";
 export interface ParseResult {
   program: Program;
   diagnostics: Diagnostic[];
+}
+
+function parseDurationMinutes(lexeme: string): number {
+  const unit = lexeme.slice(-1);
+  const num = Number.parseInt(lexeme.slice(0, -1), 10);
+  if (unit === "h") return num * 60;
+  if (unit === "d") return num * 1440;
+  return num;
+}
+
+function parseTimestampMinutes(raw: string): number | null {
+  const trimmed = raw.trim();
+  const dayMatch = /^D(\d+)\s+(\d{2}):(\d{2})$/.exec(trimmed);
+  if (dayMatch) {
+    const day = Number.parseInt(dayMatch[1]!, 10);
+    const hh = Number.parseInt(dayMatch[2]!, 10);
+    const mm = Number.parseInt(dayMatch[3]!, 10);
+    if (day < 1 || hh > 23 || mm > 59) return null;
+    return (day - 1) * 1440 + hh * 60 + mm;
+  }
+  const timeMatch = /^(\d{2}):(\d{2})$/.exec(trimmed);
+  if (timeMatch) {
+    const hh = Number.parseInt(timeMatch[1]!, 10);
+    const mm = Number.parseInt(timeMatch[2]!, 10);
+    if (hh > 23 || mm > 59) return null;
+    return hh * 60 + mm;
+  }
+  return null;
 }
 
 export function parse(
@@ -247,7 +287,21 @@ export function parse(
     isTopLevelKeyword(peek().kind) ||
     (peek().kind === "Ident" && peek().lexeme === "event" && peek(1).kind === "KwFact") ||
     (peek().kind === "Ident" && peek().lexeme === "ephemeral" && peek(1).kind === "KwLocation") ||
-    (peek().kind === "Ident" && peek().lexeme === "recount" && peek(1).kind === "KwScene");
+    (peek().kind === "Ident" && peek().lexeme === "recount" && peek(1).kind === "KwScene") ||
+    (peek().kind === "Ident" &&
+      (peek().lexeme === "relation" ||
+        peek().lexeme === "faction" ||
+        peek().lexeme === "resource") &&
+      peek(1).kind === "Ident" &&
+      peek(2).kind === "LBrace");
+
+  const isSceneStmtStart = (tok: Token): boolean =>
+    isSceneStmtKeyword(tok.kind) ||
+    (tok.kind === "Ident" &&
+      (tok.lexeme === "join" ||
+        tok.lexeme === "leave" ||
+        tok.lexeme === "consume" ||
+        tok.lexeme === "grant"));
 
   const isSceneStmtKeyword = (kind: TokenKind): boolean =>
     kind === "KwRequires" ||
@@ -645,26 +699,38 @@ export function parse(
           !expect(
             "LParen",
             "Expected '(' after 'within'.",
-            "Syntax: `within(<non-negative Int>, <BoolExpr>)`.",
+            "Syntax: `within(<non-negative Int | Duration>, <BoolExpr>)`.",
           )
         ) {
           return null;
         }
-        const stepsTok = expect(
-          "Int",
-          "Expected non-negative integer literal as first argument to 'within'.",
-          "Syntax: `within(<non-negative Int>, <BoolExpr>)`.",
-        );
-        if (!stepsTok) return null;
-        if (!expect("Comma", "Expected ',' after step count in 'within'.")) return null;
+        let steps = 0;
+        let durationMinutes: number | undefined;
+        let stepsSpan: Token["span"];
+        if (check("Duration")) {
+          const durTok = advance();
+          durationMinutes = parseDurationMinutes(durTok.lexeme);
+          stepsSpan = durTok.span;
+        } else {
+          const stepsTok = expect(
+            "Int",
+            "Expected non-negative integer or duration literal (e.g. 3 or 30m) as first argument to 'within'.",
+            "Syntax: `within(<non-negative Int | Duration>, <BoolExpr>)`.",
+          );
+          if (!stepsTok) return null;
+          steps = Number.parseInt(stepsTok.lexeme, 10);
+          stepsSpan = stepsTok.span;
+        }
+        if (!expect("Comma", "Expected ',' after window in 'within'.")) return null;
         const inner = parseExpr();
         if (!inner) return null;
         const rparen = expect("RParen", "Expected ')' to close 'within' expression.");
         if (!rparen) return null;
         return {
           kind: "WithinExpr",
-          steps: Number.parseInt(stepsTok.lexeme, 10),
-          stepsSpan: stepsTok.span,
+          steps,
+          stepsSpan,
+          ...(durationMinutes !== undefined ? { durationMinutes } : {}),
           expr: inner,
           span: mergeSpans(tok.span, rparen.span),
         };
@@ -728,6 +794,8 @@ export function parse(
     let adjacentSpan: Token["span"] | null = null;
     const monitors: IdentNode[] = [];
     let monitorsSpan: Token["span"] | null = null;
+    const travel: TravelEdgeNode[] = [];
+    let travelSpan: Token["span"] | null = null;
     let endSpan = id.span;
 
     if (match("LBrace")) {
@@ -778,13 +846,53 @@ export function parse(
               monitorsSpan = listSpan;
             }
           }
+        } else if (field.name === "travel") {
+          const lbrace = expect("LBrace", "Expected '{' to start 'travel' duration map.");
+          if (!lbrace) continue;
+          const edges: TravelEdgeNode[] = [];
+          while (!isAtEnd() && !check("RBrace")) {
+            skipOptionalCommas();
+            if (check("RBrace")) break;
+            const target = expectIdent("destination location in 'travel'");
+            if (!target) {
+              advance();
+              continue;
+            }
+            if (!expect("Colon", `Expected ':' after location '${target.name}' in 'travel'.`)) continue;
+            const durTok = expect(
+              "Duration",
+              `Expected duration literal (e.g. 25m, 1h, 2d) for travel to '${target.name}'.`,
+            );
+            if (durTok) {
+              edges.push({
+                target,
+                durationMinutes: parseDurationMinutes(durTok.lexeme),
+                span: mergeSpans(target.span, durTok.span),
+              });
+            }
+            skipOptionalCommas();
+          }
+          const rbraceInner = expect("RBrace", "Expected '}' to close 'travel' duration map.");
+          const mapSpan = mergeSpans(lbrace.span, rbraceInner ? rbraceInner.span : previous().span);
+          if (travelSpan) {
+            diagnostics.push({
+              code: "DuplicateSymbolError",
+              severity: "error",
+              message: `Duplicate field 'travel' on location '${id.name}'.`,
+              span: field.span,
+              related: [{ message: "Previous 'travel' field is here.", span: travelSpan }],
+            });
+          } else {
+            travel.push(...edges);
+            travelSpan = mapSpan;
+          }
         } else {
           diagnostics.push({
             code: "UnknownFieldError",
             severity: "error",
             message: `Unknown field '${field.name}' on location '${id.name}'.`,
             span: field.span,
-            hint: "Valid fields on 'location' are 'adjacent = [LocA, LocB]' and 'monitors = [LocA, LocB]'.",
+            hint: "Valid fields on 'location' are 'adjacent = [LocA, LocB]', 'monitors = [LocA, LocB]', and 'travel = { LocB: 25m }'.",
           });
           if (match("LBracket")) {
             while (!isAtEnd() && !check("RBracket")) advance();
@@ -807,7 +915,248 @@ export function parse(
       adjacentSpan,
       monitors,
       monitorsSpan,
+      ...(travel.length > 0 || travelSpan ? { travel, travelSpan } : {}),
       span: mergeSpans(prefixSpan ?? kw.span, endSpan),
+    };
+  };
+
+  const parseRelationDecl = (): RelationDecl | null => {
+    const kw = advance();
+    const id = expectIdent("relation");
+    if (!id) return null;
+    if (!expect("LBrace", `Expected '{' after relation '${id.name}'.`)) return null;
+
+    let valueType: TypeAnnotationNode | null = null;
+    let defaultValue: Expr | null = null;
+    let symmetric = false;
+    const initial: RelationInitialEntry[] = [];
+
+    while (!isAtEnd() && !check("RBrace")) {
+      skipOptionalCommas();
+      if (check("RBrace") || isTopLevelStart()) break;
+      const field = expectFieldName("relation field");
+      if (!field) {
+        advance();
+        continue;
+      }
+      if (!expect("Eq", `Expected '=' after '${field.name}'.`)) continue;
+      if (field.name === "type") {
+        valueType = parseTypeAnnotation();
+      } else if (field.name === "default") {
+        defaultValue = parseExpr();
+      } else if (field.name === "symmetric") {
+        const valTok = peek();
+        if (valTok.kind === "KwTrue" || valTok.kind === "KwFalse") {
+          advance();
+          symmetric = valTok.kind === "KwTrue";
+        } else {
+          error(valTok, "Expected 'true' or 'false' for relation 'symmetric' field.");
+          advance();
+        }
+      } else if (field.name === "initial") {
+        const lbrace = expect("LBrace", "Expected '{' to start relation 'initial' map.");
+        if (!lbrace) continue;
+        while (!isAtEnd() && !check("RBrace")) {
+          skipOptionalCommas();
+          if (check("RBrace")) break;
+          const lp = expect("LParen", "Expected '(' before character pair in relation 'initial'.");
+          if (!lp) {
+            advance();
+            continue;
+          }
+          const from = expectIdent("source character in relation 'initial'");
+          if (!expect("Comma", "Expected ',' between characters in relation 'initial' pair.")) continue;
+          const to = expectIdent("target character in relation 'initial'");
+          expect("RParen", "Expected ')' after character pair in relation 'initial'.");
+          if (!expect("Colon", "Expected ':' after character pair in relation 'initial'.")) continue;
+          const value = parseExpr();
+          if (from && to && value) {
+            initial.push({
+              from,
+              to,
+              value,
+              span: mergeSpans(lp.span, value.span),
+            });
+          }
+          skipOptionalCommas();
+        }
+        expect("RBrace", "Expected '}' to close relation 'initial' map.");
+      } else {
+        diagnostics.push({
+          code: "UnknownFieldError",
+          severity: "error",
+          message: `Unknown field '${field.name}' on relation '${id.name}'.`,
+          span: field.span,
+          hint: "Valid fields on 'relation' are 'type', 'default', 'symmetric', and 'initial'.",
+        });
+        skipMalformedValue();
+      }
+      skipOptionalCommas();
+    }
+
+    const rbrace = expect("RBrace", `Expected '}' to close relation '${id.name}'.`);
+    const span = mergeSpans(kw.span, rbrace ? rbrace.span : previous().span);
+    if (!valueType) {
+      diagnostics.push({
+        code: "MissingRequiredFieldError",
+        severity: "error",
+        message: `Relation '${id.name}' is missing required field 'type'.`,
+        span,
+      });
+      return null;
+    }
+    if (!defaultValue) {
+      diagnostics.push({
+        code: "MissingRequiredFieldError",
+        severity: "error",
+        message: `Relation '${id.name}' is missing required field 'default'.`,
+        span,
+      });
+      return null;
+    }
+    return {
+      kind: "RelationDecl",
+      id,
+      valueType,
+      defaultValue,
+      symmetric,
+      initial,
+      span,
+    };
+  };
+
+  const parseFactionDecl = (): FactionDecl | null => {
+    const kw = advance();
+    const id = expectIdent("faction");
+    if (!id) return null;
+    if (!expect("LBrace", `Expected '{' after faction '${id.name}'.`)) return null;
+
+    const members: IdentNode[] = [];
+    let description: FactionDecl["description"] = null;
+
+    while (!isAtEnd() && !check("RBrace")) {
+      skipOptionalCommas();
+      if (check("RBrace") || isTopLevelStart()) break;
+      const field = expectFieldName("faction field");
+      if (!field) {
+        advance();
+        continue;
+      }
+      if (!expect("Eq", `Expected '=' after '${field.name}'.`)) continue;
+      if (field.name === "members") {
+        const lbracket = expect("LBracket", "Expected '[' to start faction 'members' list.");
+        if (!lbracket) continue;
+        while (!isAtEnd() && !check("RBracket")) {
+          const m = expectIdent("character in faction 'members'");
+          if (m) members.push(m);
+          if (!match("Comma")) break;
+        }
+        expect("RBracket", "Expected ']' to close faction 'members' list.");
+      } else if (field.name === "description") {
+        const str = expect("String", "Expected string literal for faction 'description'.");
+        if (str) description = { value: str.lexeme, span: str.span };
+      } else {
+        diagnostics.push({
+          code: "UnknownFieldError",
+          severity: "error",
+          message: `Unknown field '${field.name}' on faction '${id.name}'.`,
+          span: field.span,
+          hint: "Valid fields on 'faction' are 'members' and 'description'.",
+        });
+        skipMalformedValue();
+      }
+      skipOptionalCommas();
+    }
+
+    const rbrace = expect("RBrace", `Expected '}' to close faction '${id.name}'.`);
+    return {
+      kind: "FactionDecl",
+      id,
+      members,
+      description,
+      span: mergeSpans(kw.span, rbrace ? rbrace.span : previous().span),
+    };
+  };
+
+  const parseResourceDecl = (): ResourceDecl | null => {
+    const kw = advance();
+    const id = expectIdent("resource");
+    if (!id) return null;
+    if (!expect("LBrace", `Expected '{' after resource '${id.name}'.`)) return null;
+
+    let defaultValue = 0;
+    let minValue = 0;
+    const initial: ResourceInitialEntry[] = [];
+
+    const parseSignedInt = (context: string): { value: number; span: Token["span"] } | null => {
+      let neg = false;
+      const startSpan = peek().span;
+      if (match("Minus")) neg = true;
+      const intTok = expect("Int", `Expected integer literal for ${context}.`);
+      if (!intTok) return null;
+      const parsed = Number.parseInt(intTok.lexeme, 10);
+      return { value: neg ? -parsed : parsed, span: mergeSpans(startSpan, intTok.span) };
+    };
+
+    while (!isAtEnd() && !check("RBrace")) {
+      skipOptionalCommas();
+      if (check("RBrace") || isTopLevelStart()) break;
+      const field = expectFieldName("resource field");
+      if (!field) {
+        advance();
+        continue;
+      }
+      if (!expect("Eq", `Expected '=' after '${field.name}'.`)) continue;
+      if (field.name === "default") {
+        const val = parseSignedInt("resource 'default'");
+        if (val) defaultValue = val.value;
+      } else if (field.name === "min") {
+        const val = parseSignedInt("resource 'min'");
+        if (val) minValue = val.value;
+      } else if (field.name === "initial") {
+        const lbrace = expect("LBrace", "Expected '{' to start resource 'initial' map.");
+        if (!lbrace) continue;
+        while (!isAtEnd() && !check("RBrace")) {
+          skipOptionalCommas();
+          if (check("RBrace")) break;
+          const owner = expectIdent("character in resource 'initial'");
+          if (!owner) {
+            advance();
+            continue;
+          }
+          if (!expect("Colon", `Expected ':' after '${owner.name}' in resource 'initial'.`)) continue;
+          const amt = parseSignedInt(`resource amount for '${owner.name}'`);
+          if (amt) {
+            initial.push({
+              owner,
+              amount: amt.value,
+              span: mergeSpans(owner.span, amt.span),
+            });
+          }
+          skipOptionalCommas();
+        }
+        expect("RBrace", "Expected '}' to close resource 'initial' map.");
+      } else {
+        diagnostics.push({
+          code: "UnknownFieldError",
+          severity: "error",
+          message: `Unknown field '${field.name}' on resource '${id.name}'.`,
+          span: field.span,
+          hint: "Valid fields on 'resource' are 'default', 'min', and 'initial'.",
+        });
+        skipMalformedValue();
+      }
+      skipOptionalCommas();
+    }
+
+    const rbrace = expect("RBrace", `Expected '}' to close resource '${id.name}'.`);
+    return {
+      kind: "ResourceDecl",
+      id,
+      defaultValue,
+      minValue,
+      initial,
+      span: mergeSpans(kw.span, rbrace ? rbrace.span : previous().span),
     };
   };
 
@@ -1968,6 +2317,36 @@ export function parse(
         }
         const object = expectObjectName("target object in 'set'");
         if (!object) return null;
+        if (match("LParen")) {
+          const from = expectIdent("source character in relation 'set'");
+          if (!from) return null;
+          if (!expect("Comma", `Expected ',' after '${from.name}' in relation 'set'.`)) return null;
+          const to = expectIdent("target character in relation 'set'");
+          if (!to) return null;
+          if (!expect("RParen", `Expected ')' after '${to.name}' in relation 'set'.`)) return null;
+          if (!expect("Eq", `Expected '=' after '${object.name}(${from.name}, ${to.name})'.`)) return null;
+          const value = parseExpr();
+          if (!value) return null;
+          let actor: IdentNode | undefined;
+          let endSpan = value.span;
+          if (peek().kind === "Ident" && peek().lexeme === "by") {
+            advance();
+            const parsedActor = expectIdent("actor character or persona after 'by'");
+            if (!parsedActor) return null;
+            actor = parsedActor;
+            endSpan = parsedActor.span;
+          }
+          const stmt: SetRelationStmt = {
+            kind: "SetRelationStmt",
+            relation: object,
+            from,
+            to,
+            value,
+            ...(actor ? { actor } : {}),
+            span: mergeSpans(tok.span, endSpan),
+          };
+          return stmt;
+        }
         if (!expect("Dot", `Expected '.' after '${object.name}' in 'set' statement.`)) return null;
         const field = expectCustomFieldName("target field in 'set'");
         if (!field) return null;
@@ -2032,30 +2411,59 @@ export function parse(
       }
       case "KwTransfer": {
         advance();
-        const item = expectIdent("item in 'transfer'");
-        if (!item) return null;
-        if (!expect("KwTo", "Expected 'to' in 'transfer' statement.", "Syntax: `transfer <Item> to <Character | Item | null>`.")) {
+        if (peek().kind === "Ident" && peek(1).kind === "KwTo") {
+          const item = expectIdent("item in 'transfer'");
+          if (!item) return null;
+          if (!expect("KwTo", "Expected 'to' in 'transfer' statement.", "Syntax: `transfer <Item> to <Character | Item | null>`.")) {
+            return null;
+          }
+          let to: IdentNode | null = null;
+          let toSpan: Token["span"];
+          if (match("KwNull")) {
+            to = null;
+            toSpan = previous().span;
+          } else {
+            const targetId = expectIdent("recipient character or container item in 'transfer'");
+            if (!targetId) return null;
+            to = targetId;
+            toSpan = targetId.span;
+          }
+          const inlineOverride = parseOptionalInlineOverride();
+          const stmt: TransferStmt = {
+            kind: "TransferStmt",
+            item,
+            to,
+            toSpan,
+            ...(inlineOverride ? { inlineOverride } : {}),
+            span: mergeSpans(tok.span, inlineOverride ? inlineOverride.span : toSpan),
+          };
+          return stmt;
+        }
+        const amount = parseExpr();
+        if (!amount) return null;
+        const resource = expectIdent("resource name in 'transfer'");
+        if (!resource) return null;
+        if (peek().kind !== "Ident" || peek().lexeme !== "from") {
+          error(peek(), "Expected 'from' in resource 'transfer' statement.", "Syntax: `transfer <amount> <Resource> from <CharA> to <CharB>`.");
           return null;
         }
-        let to: IdentNode | null = null;
-        let toSpan: Token["span"];
-        if (match("KwNull")) {
-          to = null;
-          toSpan = previous().span;
-        } else {
-          const targetId = expectIdent("recipient character or container item in 'transfer'");
-          if (!targetId) return null;
-          to = targetId;
-          toSpan = targetId.span;
+        advance();
+        const from = expectIdent("source character in resource 'transfer'");
+        if (!from) return null;
+        if (!expect("KwTo", "Expected 'to' in resource 'transfer' statement.", "Syntax: `transfer <amount> <Resource> from <CharA> to <CharB>`.")) {
+          return null;
         }
+        const to = expectIdent("recipient character in resource 'transfer'");
+        if (!to) return null;
         const inlineOverride = parseOptionalInlineOverride();
-        const stmt: TransferStmt = {
-          kind: "TransferStmt",
-          item,
+        const stmt: TransferResourceStmt = {
+          kind: "TransferResourceStmt",
+          amount,
+          resource,
+          from,
           to,
-          toSpan,
           ...(inlineOverride ? { inlineOverride } : {}),
-          span: mergeSpans(tok.span, inlineOverride ? inlineOverride.span : toSpan),
+          span: mergeSpans(tok.span, inlineOverride ? inlineOverride.span : to.span),
         };
         return stmt;
       }
@@ -2547,11 +2955,90 @@ export function parse(
         };
         return stmt;
       }
+      case "Ident": {
+        if (tok.lexeme === "join") {
+          advance();
+          const character = expectIdent("character in 'join'");
+          if (!character) return null;
+          const faction = expectIdent("faction in 'join'");
+          if (!faction) return null;
+          const stmt: JoinFactionStmt = {
+            kind: "JoinFactionStmt",
+            character,
+            faction,
+            span: mergeSpans(tok.span, faction.span),
+          };
+          return stmt;
+        }
+        if (tok.lexeme === "leave") {
+          advance();
+          const character = expectIdent("character in 'leave'");
+          if (!character) return null;
+          const faction = expectIdent("faction in 'leave'");
+          if (!faction) return null;
+          const stmt: LeaveFactionStmt = {
+            kind: "LeaveFactionStmt",
+            character,
+            faction,
+            span: mergeSpans(tok.span, faction.span),
+          };
+          return stmt;
+        }
+        if (tok.lexeme === "consume") {
+          advance();
+          const amount = parseExpr();
+          if (!amount) return null;
+          const resource = expectIdent("resource name in 'consume'");
+          if (!resource) return null;
+          if (peek().kind !== "Ident" || peek().lexeme !== "from") {
+            error(peek(), "Expected 'from' in 'consume' statement.", "Syntax: `consume <amount> <Resource> from <Character>`.");
+            return null;
+          }
+          advance();
+          const owner = expectIdent("character in 'consume'");
+          if (!owner) return null;
+          const stmt: ConsumeResourceStmt = {
+            kind: "ConsumeResourceStmt",
+            amount,
+            resource,
+            owner,
+            span: mergeSpans(tok.span, owner.span),
+          };
+          return stmt;
+        }
+        if (tok.lexeme === "grant") {
+          advance();
+          const amount = parseExpr();
+          if (!amount) return null;
+          const resource = expectIdent("resource name in 'grant'");
+          if (!resource) return null;
+          if (!expect("KwTo", "Expected 'to' in 'grant' statement.", "Syntax: `grant <amount> <Resource> to <Character>`.")) {
+            return null;
+          }
+          const owner = expectIdent("character in 'grant'");
+          if (!owner) return null;
+          const stmt: GrantResourceStmt = {
+            kind: "GrantResourceStmt",
+            amount,
+            resource,
+            owner,
+            span: mergeSpans(tok.span, owner.span),
+          };
+          return stmt;
+        }
+        error(
+          tok,
+          `Unexpected token '${tok.lexeme || "EOF"}' in scene body.`,
+          "Valid statements: 'requires', 'set', 'move', 'transfer', 'consume', 'grant', 'join', 'leave', 'destroy', 'learn', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
+        );
+        advance();
+        return null;
+      }
       default:
         error(
           tok,
           `Unexpected token '${tok.lexeme || "EOF"}' in scene body.`,
-          "Valid statements: 'requires', 'set', 'move', 'transfer', 'destroy', 'learn', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
+          "Valid statements: 'requires', 'set', 'move', 'transfer', 'consume', 'grant', 'join', 'leave', 'destroy', 'learn', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
         );
         advance();
         return null;
@@ -2572,6 +3059,10 @@ export function parse(
     let recountBy: IdentNode | undefined;
     let presentCharacters: IdentNode[] | undefined;
     let presentSpan: Token["span"] | undefined;
+    let atTime: SceneDecl["atTime"];
+    let duration: SceneDecl["duration"];
+    let after: SceneDecl["after"];
+    let concurrentWith: SceneDecl["concurrentWith"];
     let sourceAnchor: SourceAnchorNode | undefined;
 
     while (!isAtEnd() && !check("LBrace")) {
@@ -2682,6 +3173,79 @@ export function parse(
         } else {
           atLocation = locId;
         }
+      } else if (hTok.kind === "Ident" && hTok.lexeme === "at_time") {
+        advance();
+        const tTok = expect("String", 'Expected timestamp string after \'at_time\' (e.g. "14:00" or "D2 09:30").');
+        if (!tTok) continue;
+        const mins = parseTimestampMinutes(tTok.lexeme);
+        if (mins === null) {
+          diagnostics.push({
+            code: "InvalidTimeFormatError",
+            severity: "error",
+            message: `Invalid timestamp '${tTok.lexeme}' in 'at_time'.`,
+            span: tTok.span,
+            hint: 'Use 24-hour format "HH:MM" (e.g. "14:30") or multi-day format "D<N> HH:MM" (e.g. "D2 08:15").',
+          });
+        } else if (atTime) {
+          error(hTok, "Duplicate 'at_time' clause in scene header.");
+        } else {
+          atTime = { raw: tTok.lexeme, minutes: mins, span: mergeSpans(hTok.span, tTok.span) };
+        }
+      } else if (hTok.kind === "Ident" && hTok.lexeme === "duration") {
+        advance();
+        const dTok = expect("Duration", "Expected duration literal after 'duration' (e.g. 20m, 1h, 2d).");
+        if (!dTok) continue;
+        if (duration) {
+          error(hTok, "Duplicate 'duration' clause in scene header.");
+        } else {
+          duration = {
+            raw: dTok.lexeme,
+            minutes: parseDurationMinutes(dTok.lexeme),
+            span: mergeSpans(hTok.span, dTok.span),
+          };
+        }
+      } else if (hTok.kind === "Ident" && hTok.lexeme === "after") {
+        advance();
+        const sTok = expect("String", 'Expected scene name string literal after \'after\'.');
+        if (!sTok) continue;
+        let offsetMinutes = 0;
+        let endSpan = sTok.span;
+        if (match("Plus")) {
+          const offTok = expect("Duration", "Expected duration literal after '+' in 'after' clause (e.g. 10m).");
+          if (offTok) {
+            offsetMinutes = parseDurationMinutes(offTok.lexeme);
+            endSpan = offTok.span;
+          }
+        }
+        if (after) {
+          error(hTok, "Duplicate 'after' clause in scene header.");
+        } else {
+          after = {
+            sceneName: sTok.lexeme,
+            sceneNameSpan: sTok.span,
+            offsetMinutes,
+            span: mergeSpans(hTok.span, endSpan),
+          };
+        }
+      } else if (hTok.kind === "Ident" && hTok.lexeme === "concurrent") {
+        advance();
+        const withTok = peek();
+        if (withTok.kind !== "Ident" || withTok.lexeme !== "with") {
+          error(withTok, "Expected 'with' after 'concurrent' in scene header.", 'Syntax: `concurrent with "SceneName"`.');
+          continue;
+        }
+        advance();
+        const sTok = expect("String", 'Expected scene name string literal after \'concurrent with\'.');
+        if (!sTok) continue;
+        if (concurrentWith) {
+          error(hTok, "Duplicate 'concurrent with' clause in scene header.");
+        } else {
+          concurrentWith = {
+            sceneName: sTok.lexeme,
+            sceneNameSpan: sTok.span,
+            span: mergeSpans(hTok.span, sTok.span),
+          };
+        }
       } else if (hTok.kind === "Ident" && hTok.lexeme === "with") {
         advance();
         const lbracket = expect("LBracket", "Expected '[' after 'with' in scene header.");
@@ -2730,7 +3294,7 @@ export function parse(
           !isAtEnd() &&
           !check("RBrace") &&
           !isTopLevelStart() &&
-          !isSceneStmtKeyword(peek().kind)
+          !isSceneStmtStart(peek())
         ) {
           advance();
         }
@@ -2747,6 +3311,10 @@ export function parse(
       ...(fromInitial ? { fromInitial, fromInitialSpan } : {}),
       ...(atLocation ? { atLocation } : {}),
       ...(presentCharacters !== undefined ? { presentCharacters, presentSpan } : {}),
+      ...(atTime ? { atTime } : {}),
+      ...(duration ? { duration } : {}),
+      ...(after ? { after } : {}),
+      ...(concurrentWith ? { concurrentWith } : {}),
       ...(sourceAnchor ? { sourceAnchor } : {}),
       statements,
       span: mergeSpans(prefixSpan ?? kw.span, rbrace ? rbrace.span : previous().span),
@@ -2831,10 +3399,22 @@ export function parse(
           decl = parseSceneDecl("recount", recTok.span);
           break;
         }
+        if (tok.lexeme === "relation") {
+          decl = parseRelationDecl();
+          break;
+        }
+        if (tok.lexeme === "faction") {
+          decl = parseFactionDecl();
+          break;
+        }
+        if (tok.lexeme === "resource") {
+          decl = parseResourceDecl();
+          break;
+        }
         error(
           tok,
           `Unexpected top-level token '${tok.lexeme || "EOF"}'.`,
-          "Valid declarations: 'import', 'continues', 'location', 'ephemeral location', 'fact', 'event fact', 'persona', 'trait', 'pred', 'character', 'item', 'world', 'law', 'axiom', 'scene', 'flashback scene', 'flashforward scene', 'recount scene'.",
+          "Valid declarations: 'import', 'continues', 'location', 'ephemeral location', 'relation', 'faction', 'resource', 'fact', 'event fact', 'persona', 'trait', 'pred', 'character', 'item', 'world', 'law', 'axiom', 'scene', 'flashback scene', 'flashforward scene', 'recount scene'.",
         );
         advance();
         synchronizeTopLevel();

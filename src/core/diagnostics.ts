@@ -74,7 +74,13 @@ export type DiagnosticCode =
   | "AlreadyDestroyedError"
   | "EphemeralLocationOccupiedWarning"
   | "SelfMediatedDialogueError"
-  | "InvalidSourceRangeError";
+  | "InvalidSourceRangeError"
+  | "InvalidTimeFormatError"
+  | "ClockError"
+  | "UbiquityError"
+  | "ImpossibleTravelError"
+  | "ConcurrentMutationConflictError"
+  | "InsufficientResourceError";
 
 export interface RelatedInfo {
   message: string;

@@ -70,6 +70,9 @@ const TOP_LEVEL_KEYWORDS: readonly { label: string; detail: string }[] = [
   { label: "continues", detail: 'continues "ep01.kn" | "state.json"' },
   { label: "location", detail: "Declare a spatial node" },
   { label: "ephemeral location", detail: "Declare a temporary episode-only location" },
+  { label: "relation", detail: "Declare a directed or symmetric character relation" },
+  { label: "faction", detail: "Declare a dynamic group/faction of characters" },
+  { label: "resource", detail: "Declare a fungible quantitative resource" },
   { label: "fact", detail: "Declare a world truth or derived fact" },
   { label: "event fact", detail: "Declare a monotonic observable event fact" },
   { label: "character", detail: "Declare an actor with static and mutable state" },
@@ -90,7 +93,17 @@ const SCENE_KEYWORDS: readonly { label: string; detail: string }[] = [
   { label: "requires", detail: "Assert a precondition expression" },
   { label: "set", detail: "set <target> = <expr> [by <Actor>]" },
   { label: "move", detail: "move <Char | [C1, C2]> to <Location | null>" },
-  { label: "transfer", detail: "transfer <Item> to <Char | Item | null>" },
+  { label: "transfer", detail: "transfer <Item> to <Target> | transfer <amount> <Res> from <A> to <B>" },
+  { label: "consume", detail: "consume <amount> <Resource> from <Character>" },
+  { label: "grant", detail: "grant <amount> <Resource> to <Character>" },
+  { label: "join", detail: "join <Character> <Faction>" },
+  { label: "leave", detail: "leave <Character> <Faction>" },
+  { label: "in_faction", detail: "in_faction(Character, Faction): Bool" },
+  { label: "at_time", detail: 'at_time "HH:MM" | "D2 09:00"' },
+  { label: "duration", detail: "duration 20m | 1h | 2d" },
+  { label: "after", detail: 'after "SceneName" [+ 10m]' },
+  { label: "concurrent", detail: 'concurrent with "SceneName"' },
+  { label: "ImpossibleTravel", detail: "Built-in law enforcing Dijkstra travel times" },
   { label: "learn", detail: "learn <Char> <Fact> as <State> [from <Source>]" },
   { label: "observe", detail: "observe <Char> <Fact> [as <State>] [of <Target>] [via \"...\"]" },
   { label: "attach", detail: "attach <Entity | [...]> to <Host>" },
@@ -484,13 +497,49 @@ export function getLspHover(
       const isEph = checked.ephemeralLocations.has(sym.name);
       const adj = getOwn(checked.locationAdjacency, sym.name) ?? [];
       const mon = getOwn(checked.locationMonitors, sym.name) ?? [];
+      const travel = getOwn(checked.locationTravel, sym.name) ?? {};
       const here = Object.entries(snapshot.characters)
         .filter(([, c]) => c.alive && c.location === sym.name)
         .map(([id]) => id);
       const lines = [`**${isEph ? "ephemeral location" : "location"} ${sym.name}**`];
       if (adj.length > 0) lines.push(`- adjacent: ${adj.map((l) => `\`${l}\``).join(", ")}`);
       if (mon.length > 0) lines.push(`- monitors: ${mon.map((l) => `\`${l}\``).join(", ")}`);
+      const travelEntries = Object.entries(travel);
+      if (travelEntries.length > 0) {
+        lines.push(`- travel: ${travelEntries.map(([t, m]) => `\`${t}: ${m}m\``).join(", ")}`);
+      }
       lines.push(`- present at *${sceneLabel}*: ${here.length > 0 ? here.map((c) => `\`${c}\``).join(", ") : "none"}`);
+      return { contents: { kind: "markdown", value: lines.join("\n") }, range: hit.range };
+    }
+    case "Relation": {
+      const rel = getOwn(checked.relations, sym.name);
+      if (!rel) return null;
+      const pairs = Object.entries(getOwn(snapshot.relations, sym.name) ?? {});
+      const lines = [
+        `**relation ${rel.id}** (\`${typeToString(rel.valueType)}\`, default=\`${formatVal(rel.defaultValue)}\`${rel.symmetric ? ", symmetric" : ""})`,
+      ];
+      if (pairs.length > 0) {
+        lines.push("", `State at *${sceneLabel}*:`, ...pairs.map(([p, v]) => `- \`${p}\`: \`${formatVal(v)}\``));
+      }
+      return { contents: { kind: "markdown", value: lines.join("\n") }, range: hit.range };
+    }
+    case "Faction": {
+      const fac = getOwn(checked.factions, sym.name);
+      if (!fac) return null;
+      const members = getOwn(snapshot.factions, sym.name) ?? [];
+      const lines = [`**faction ${fac.id}**`];
+      if (fac.description) lines.push("", fac.description);
+      lines.push("", `Members at *${sceneLabel}*: ${members.length > 0 ? members.map((m) => `\`${m}\``).join(", ") : "none"}`);
+      return { contents: { kind: "markdown", value: lines.join("\n") }, range: hit.range };
+    }
+    case "Resource": {
+      const res = getOwn(checked.resources, sym.name);
+      if (!res) return null;
+      const balances = Object.entries(getOwn(snapshot.resources, sym.name) ?? {});
+      const lines = [`**resource ${res.id}** (default=\`${res.defaultValue}\`, min=\`${res.minValue}\`)`];
+      if (balances.length > 0) {
+        lines.push("", `Balances at *${sceneLabel}*:`, ...balances.map(([o, v]) => `- \`${o}\`: \`${v}\``));
+      }
       return { contents: { kind: "markdown", value: lines.join("\n") }, range: hit.range };
     }
     case "Persona": {

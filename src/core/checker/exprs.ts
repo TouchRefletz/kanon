@@ -64,6 +64,9 @@ export function createExprChecker(ctx: CheckerContext): ExprChecker {
     personas,
     traits,
     predicates,
+    relations,
+    factions,
+    resources,
     characterMeta,
     characterSchemas,
     itemMeta,
@@ -619,6 +622,30 @@ export function createExprChecker(ctx: CheckerContext): ExprChecker {
               span: expr.span,
             });
             return null;
+          case "Relation":
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Relation '${sym.name}' must be called with two characters (e.g. '${sym.name}(A, B)').`,
+              span: expr.span,
+            });
+            return null;
+          case "Faction":
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Faction '${sym.name}' cannot be used as a standalone value. Use 'in_faction(Char, ${sym.name})'.`,
+              span: expr.span,
+            });
+            return null;
+          case "Resource":
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Resource '${sym.name}' must be called with a character (e.g. '${sym.name}(A)').`,
+              span: expr.span,
+            });
+            return null;
         }
       }
       case "PrevExpr": {
@@ -845,6 +872,99 @@ export function createExprChecker(ctx: CheckerContext): ExprChecker {
             }
           }
           return record(TYPE_BOOL);
+        }
+        if (expr.callee.name === "in_faction") {
+          if (expr.args.length !== 2) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Built-in predicate 'in_faction' expects 2 argument(s), got ${expr.args.length}.`,
+              span: expr.span,
+            });
+            for (const arg of expr.args) inferExprType(arg, prevContext, scope, nonNullPaths, temporalContext, depth + 1);
+            return record(TYPE_BOOL);
+          }
+          const charArg = expr.args[0]!;
+          const charType = inferExprType(charArg, prevContext, scope, nonNullPaths, temporalContext, depth + 1);
+          if (charType && !isAssignable(TYPE_CHARACTER, charType)) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `First argument of 'in_faction' must be a Character, got '${typeToString(charType)}'.`,
+              span: charArg.span,
+            });
+          }
+          const facArg = expr.args[1]!;
+          if (facArg.kind !== "IdentExpr") {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Second argument of 'in_faction' must be a Faction identifier.`,
+              span: facArg.span,
+            });
+          } else {
+            const facSym = symbols.get(facArg.name);
+            if (!facSym || facSym.kind !== "Faction" || !hasOwn(factions, facSym.name)) {
+              diagnostics.push({
+                code: facSym ? "TypeMismatchError" : "UndefinedSymbolError",
+                severity: "error",
+                message: facSym
+                  ? `Second argument of 'in_faction' must be a Faction, got ${facSym.kind} '${facArg.name}'.`
+                  : `Undefined faction '${facArg.name}' in 'in_faction'.`,
+                span: facArg.span,
+              });
+            }
+          }
+          return record(TYPE_BOOL);
+        }
+        if (hasOwn(relations, expr.callee.name)) {
+          const relInfo = getOwn(relations, expr.callee.name)!;
+          if (expr.args.length !== 2) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Relation '${relInfo.id}' expects 2 Character argument(s), got ${expr.args.length}.`,
+              span: expr.span,
+            });
+            for (const arg of expr.args) inferExprType(arg, prevContext, scope, nonNullPaths, temporalContext, depth + 1);
+            return record(relInfo.valueType);
+          }
+          for (const argExpr of expr.args) {
+            const argType = inferExprType(argExpr, prevContext, scope, nonNullPaths, temporalContext, depth + 1);
+            if (argType && !isAssignable(TYPE_CHARACTER, argType)) {
+              diagnostics.push({
+                code: "TypeMismatchError",
+                severity: "error",
+                message: `Relation '${relInfo.id}' expects 'Character' arguments, got '${typeToString(argType)}'.`,
+                span: argExpr.span,
+              });
+            }
+          }
+          return record(relInfo.valueType);
+        }
+        if (hasOwn(resources, expr.callee.name)) {
+          const resInfo = getOwn(resources, expr.callee.name)!;
+          if (expr.args.length !== 1) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Resource '${resInfo.id}' expects 1 Character argument, got ${expr.args.length}.`,
+              span: expr.span,
+            });
+            for (const arg of expr.args) inferExprType(arg, prevContext, scope, nonNullPaths, temporalContext, depth + 1);
+            return record(TYPE_INT);
+          }
+          const argExpr = expr.args[0]!;
+          const argType = inferExprType(argExpr, prevContext, scope, nonNullPaths, temporalContext, depth + 1);
+          if (argType && !isAssignable(TYPE_CHARACTER, argType)) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Resource '${resInfo.id}' expects a 'Character' argument, got '${typeToString(argType)}'.`,
+              span: argExpr.span,
+            });
+          }
+          return record(TYPE_INT);
         }
         const sym = symbols.get(expr.callee.name);
         if (!sym) {

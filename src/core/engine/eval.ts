@@ -303,7 +303,10 @@ export function formatCanonicalExprKey(expr: Expr): string {
       result = `${expr.op}(${formatCanonicalExprKey(expr.expr)})`;
       break;
     case "WithinExpr":
-      result = `within(${expr.steps},${formatCanonicalExprKey(expr.expr)})`;
+      result =
+        expr.durationMinutes !== undefined
+          ? `within(${expr.durationMinutes}m,${formatCanonicalExprKey(expr.expr)})`
+          : `within(${expr.steps},${formatCanonicalExprKey(expr.expr)})`;
       break;
   }
   CANONICAL_EXPR_KEY_CACHE.set(expr, result);
@@ -586,6 +589,31 @@ export function evaluateExpr(
         const adj = getOwn(program.locationAdjacency, a);
         return adj ? adj.includes(b) : false;
       }
+      if (expr.callee.name === "in_faction") {
+        const charVal = evaluateExpr(expr.args[0]!, program, prevSnap, currSnap, env, undefined, traceCtx);
+        const facArg = expr.args[1]!;
+        const facName = facArg.kind === "IdentExpr" ? facArg.name : String(evaluateExpr(facArg, program, prevSnap, currSnap, env, undefined, traceCtx));
+        if (typeof charVal !== "string") return false;
+        const members = getOwn(currSnap.factions, facName);
+        return members ? members.includes(charVal) : false;
+      }
+      if (hasOwn(program.relations, expr.callee.name)) {
+        const rel = getOwn(program.relations, expr.callee.name)!;
+        const fromVal = evaluateExpr(expr.args[0]!, program, prevSnap, currSnap, env, undefined, traceCtx);
+        const toVal = evaluateExpr(expr.args[1]!, program, prevSnap, currSnap, env, undefined, traceCtx);
+        if (typeof fromVal !== "string" || typeof toVal !== "string") return rel.defaultValue;
+        const relMap = getOwn(currSnap.relations, rel.id);
+        const val = getOwn(relMap, `${fromVal}->${toVal}`);
+        return val !== undefined ? val : rel.defaultValue;
+      }
+      if (hasOwn(program.resources, expr.callee.name)) {
+        const res = getOwn(program.resources, expr.callee.name)!;
+        const ownerVal = evaluateExpr(expr.args[0]!, program, prevSnap, currSnap, env, undefined, traceCtx);
+        if (typeof ownerVal !== "string") return res.defaultValue;
+        const resMap = getOwn(currSnap.resources, res.id);
+        const val = getOwn(resMap, ownerVal);
+        return val !== undefined ? val : res.defaultValue;
+      }
       const pred = getOwn(program.predicates, expr.callee.name);
       if (!pred) {
         throw new EvalRuntimeError(
@@ -715,6 +743,35 @@ export function evaluateExpr(
     }
     case "WithinExpr": {
       if (!traceCtx) {
+        return false;
+      }
+      if (expr.durationMinutes !== undefined) {
+        const originSnap = traceCtx.snapshots[traceCtx.currentIndex];
+        const originMin = originSnap?.clockMinutes;
+        if (originMin === undefined) {
+          return Boolean(traceCtx.optimisticOpenFuture);
+        }
+        let sawPastWindow = false;
+        for (let k = traceCtx.currentIndex; k < traceCtx.snapshots.length; k++) {
+          const s = traceCtx.snapshots[k]!;
+          if (s.clockMinutes !== undefined && s.clockMinutes - originMin > expr.durationMinutes) {
+            sawPastWindow = true;
+            break;
+          }
+          const histCtx: TraceContext = {
+            ...traceCtx,
+            currentIndex: k,
+            ...(traceCtx.snapshotSceneIndices && traceCtx.snapshotSceneIndices[k] !== undefined
+              ? { activeSceneIdx: traceCtx.snapshotSceneIndices[k] }
+              : {}),
+          };
+          if (Boolean(evaluateExpr(expr.expr, program, s, s, env, undefined, histCtx))) {
+            return true;
+          }
+        }
+        if (traceCtx.optimisticOpenFuture && !sawPastWindow) {
+          return true;
+        }
         return false;
       }
       const end = Math.min(traceCtx.currentIndex + expr.steps, traceCtx.snapshots.length - 1);

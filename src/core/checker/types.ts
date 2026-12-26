@@ -3,6 +3,7 @@ import {
   type CharacterDecl,
   Expr,
   FactDecl,
+  FactionDecl,
   FieldDeclNode,
   ItemDecl,
   LawDecl,
@@ -11,6 +12,8 @@ import {
   PersonaDecl,
   PredDecl,
   Program,
+  RelationDecl,
+  ResourceDecl,
   SceneDecl,
   TraitDecl,
   TypeAnnotationNode,
@@ -53,7 +56,10 @@ export type SymbolKind =
   | "Item"
   | "Law"
   | "Trait"
-  | "Pred";
+  | "Pred"
+  | "Relation"
+  | "Faction"
+  | "Resource";
 
 export interface SymbolEntry {
   kind: SymbolKind;
@@ -135,8 +141,29 @@ export interface PersonaMeta {
   span: Span;
 }
 
+export interface RelationInfo {
+  id: string;
+  valueType: KanonType;
+  defaultValue: RuntimeValue;
+  symmetric: boolean;
+  span: Span;
+}
+
+export interface FactionInfo {
+  id: string;
+  description: string;
+  span: Span;
+}
+
+export interface ResourceInfo {
+  id: string;
+  defaultValue: number;
+  minValue: number;
+  span: Span;
+}
+
 export interface BuiltInLawMeta {
-  id: "PhysicalTransfer" | "NoTelepathicKnowledge";
+  id: "PhysicalTransfer" | "NoTelepathicKnowledge" | "ImpossibleTravel";
   ruleSource: string;
   description: string;
 }
@@ -156,10 +183,21 @@ export const BUILTIN_LAWS: Record<BuiltInLawMeta["id"], BuiltInLawMeta> = {
     description:
       "A character cannot gain certain knowledge (Knows / KnowsFalse) unless the fact is public/broadcast or a living source in the same or an adjacent location already holds it.",
   },
+  ImpossibleTravel: {
+    id: "ImpossibleTravel",
+    ruleSource:
+      "elapsed_minutes(prev_scene, cur_scene) >= shortest_travel_minutes(prev_location, cur_location)",
+    description:
+      "A living character cannot move between two locations in less time than the shortest weighted travel path (Dijkstra) between them.",
+  },
 };
 
 export function isBuiltInLaw(name: string): name is BuiltInLawMeta["id"] {
-  return name === "PhysicalTransfer" || name === "NoTelepathicKnowledge";
+  return (
+    name === "PhysicalTransfer" ||
+    name === "NoTelepathicKnowledge" ||
+    name === "ImpossibleTravel"
+  );
 }
 
 export interface LawInfo {
@@ -196,11 +234,15 @@ export interface ItemSnapshot {
  */
 export interface Snapshot {
   sceneName: string;
+  clockMinutes?: number;
   world: Record<string, RuntimeValue>;
   characters: Record<string, CharacterSnapshot>;
   items: Record<string, ItemSnapshot>;
   factTruths: Record<string, boolean>;
   publicFacts: Record<string, boolean>;
+  relations?: Record<string, Record<string, RuntimeValue>>;
+  factions?: Record<string, string[]>;
+  resources?: Record<string, Record<string, number>>;
 }
 
 export interface EntityActiveFromScene {
@@ -217,6 +259,10 @@ export interface CheckedProgram {
   ephemeralLocations: ReadonlySet<string>;
   locationAdjacency: Record<string, string[]>;
   locationMonitors: Record<string, string[]>;
+  locationTravel: Record<string, Record<string, number>>;
+  relations: Record<string, RelationInfo>;
+  factions: Record<string, FactionInfo>;
+  resources: Record<string, ResourceInfo>;
   facts: Record<string, FactInfo>;
   derivedFactOrder: string[];
   personas: Record<string, PersonaMeta>;
@@ -338,6 +384,9 @@ export interface CheckerContext {
   symbols: Map<string, SymbolEntry>;
 
   locationDecls: LocationDecl[];
+  relationDecls: RelationDecl[];
+  factionDecls: FactionDecl[];
+  resourceDecls: ResourceDecl[];
   factDecls: FactDecl[];
   personaDecls: PersonaDecl[];
   traitDecls: TraitDecl[];
@@ -353,6 +402,10 @@ export interface CheckerContext {
   ephemeralLocations: Set<string>;
   locationAdjacency: Record<string, string[]>;
   locationMonitors: Record<string, string[]>;
+  locationTravel: Record<string, Record<string, number>>;
+  relations: Record<string, RelationInfo>;
+  factions: Record<string, FactionInfo>;
+  resources: Record<string, ResourceInfo>;
 
   facts: Record<string, FactInfo>;
   personas: Record<string, PersonaMeta>;
@@ -374,6 +427,9 @@ export interface CheckerContext {
   initialWorld: Record<string, RuntimeValue>;
   initialCharacters: Record<string, CharacterSnapshot>;
   initialItems: Record<string, ItemSnapshot>;
+  initialRelations: Record<string, Record<string, RuntimeValue>>;
+  initialFactions: Record<string, string[]>;
+  initialResources: Record<string, Record<string, number>>;
 
   traitTargetByName: Map<string, TraitTarget>;
   declaredEntityTraits: Map<string, Set<string>>;

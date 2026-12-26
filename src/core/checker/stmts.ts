@@ -12,6 +12,7 @@ import {
   optionalType,
   TYPE_BOOL,
   TYPE_CHARACTER,
+  TYPE_INT,
   TYPE_ITEM,
   TYPE_LOCATION,
   TYPE_STRING,
@@ -35,6 +36,9 @@ export function validateScenes(
     locations,
     facts,
     personas,
+    relations,
+    factions,
+    resources,
     characterMeta,
     characterSchemas,
     itemMeta,
@@ -59,6 +63,9 @@ export function validateScenes(
       secretFactsRequiringTarget.set(it.secret, `item '${it.id}'`);
     }
   }
+
+  // Track earlier main-timeline scene names for clock/concurrency header validation
+  const seenMainSceneNames = new Map<string, Span>();
 
   // Scenes
   for (const scene of sceneDecls) {
@@ -118,6 +125,43 @@ export function validateScenes(
           span: scene.presentSpan ?? scene.nameSpan,
         });
       }
+      if (scene.after) {
+        if (!seenMainSceneNames.has(scene.after.sceneName)) {
+          diagnostics.push({
+            code: "ClockError",
+            severity: "error",
+            message: `Scene "${scene.name}" declares 'after "${scene.after.sceneName}"', which is not an earlier main-timeline scene.`,
+            span: scene.after.sceneNameSpan,
+          });
+        }
+      }
+      if (scene.concurrentWith) {
+        if (!seenMainSceneNames.has(scene.concurrentWith.sceneName)) {
+          diagnostics.push({
+            code: "ClockError",
+            severity: "error",
+            message: `Scene "${scene.name}" declares 'concurrent with "${scene.concurrentWith.sceneName}"', which is not an earlier main-timeline scene.`,
+            span: scene.concurrentWith.sceneNameSpan,
+          });
+        }
+      }
+      if (scene.after && scene.atTime) {
+        diagnostics.push({
+          code: "ClockError",
+          severity: "error",
+          message: `Scene "${scene.name}" cannot specify both 'at_time' and 'after'.`,
+          span: scene.atTime.span,
+        });
+      }
+      if (scene.concurrentWith && (scene.atTime || scene.after)) {
+        diagnostics.push({
+          code: "ClockError",
+          severity: "error",
+          message: `Scene "${scene.name}" cannot specify 'concurrent with' together with 'at_time' or 'after'.`,
+          span: scene.concurrentWith.span,
+        });
+      }
+      seenMainSceneNames.set(scene.name, scene.nameSpan);
     }
     if (scene.atLocation) {
       const locSym = symbols.get(scene.atLocation.name);
@@ -1535,6 +1579,161 @@ export function validateScenes(
                 span: stmt.actor.span,
               });
             }
+          }
+          break;
+        }
+        case "SetRelationStmt": {
+          const relInfo = getOwn(relations, stmt.relation.name);
+          if (!relInfo) {
+            diagnostics.push({
+              code: symbols.has(stmt.relation.name) ? "TypeMismatchError" : "UndefinedSymbolError",
+              severity: "error",
+              message: symbols.has(stmt.relation.name)
+                ? `'${stmt.relation.name}' is not a relation.`
+                : `Undefined relation '${stmt.relation.name}'.`,
+              span: stmt.relation.span,
+            });
+            break;
+          }
+          for (const charRef of [stmt.from, stmt.to]) {
+            const cSym = symbols.get(charRef.name);
+            if (!cSym || cSym.kind !== "Character") {
+              diagnostics.push({
+                code: cSym ? "TypeMismatchError" : "UndefinedSymbolError",
+                severity: "error",
+                message: cSym
+                  ? `Relation '${relInfo.id}' expects Character, got ${cSym.kind} '${charRef.name}'.`
+                  : `Undefined character '${charRef.name}'.`,
+                span: charRef.span,
+              });
+            }
+          }
+          const rhsType = inferExprType(stmt.value, "none");
+          if (rhsType && !isAssignable(relInfo.valueType, rhsType)) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Cannot assign '${typeToString(rhsType)}' to relation '${relInfo.id}' of type '${typeToString(relInfo.valueType)}'.`,
+              span: stmt.value.span,
+            });
+          }
+          if (stmt.actor) {
+            const actorSym = symbols.get(stmt.actor.name);
+            if (!actorSym || (actorSym.kind !== "Character" && actorSym.kind !== "Persona")) {
+              diagnostics.push({
+                code: actorSym ? "TypeMismatchError" : "UndefinedSymbolError",
+                severity: "error",
+                message: actorSym
+                  ? `'set ... by' actor must be a Character or Persona, got ${actorSym.kind} '${actorSym.name}'.`
+                  : `Undefined actor '${stmt.actor.name}' in 'set ... by'.`,
+                span: stmt.actor.span,
+              });
+            }
+          }
+          break;
+        }
+        case "JoinFactionStmt":
+        case "LeaveFactionStmt": {
+          const cSym = symbols.get(stmt.character.name);
+          if (!cSym || cSym.kind !== "Character") {
+            diagnostics.push({
+              code: cSym ? "TypeMismatchError" : "UndefinedSymbolError",
+              severity: "error",
+              message: cSym
+                ? `'${stmt.kind === "JoinFactionStmt" ? "join" : "leave"}' expects a Character, got ${cSym.kind} '${stmt.character.name}'.`
+                : `Undefined character '${stmt.character.name}'.`,
+              span: stmt.character.span,
+            });
+          }
+          if (!hasOwn(factions, stmt.faction.name)) {
+            const fSym = symbols.get(stmt.faction.name);
+            diagnostics.push({
+              code: fSym ? "TypeMismatchError" : "UndefinedSymbolError",
+              severity: "error",
+              message: fSym
+                ? `'${stmt.kind === "JoinFactionStmt" ? "join" : "leave"}' expects a Faction, got ${fSym.kind} '${stmt.faction.name}'.`
+                : `Undefined faction '${stmt.faction.name}'.`,
+              span: stmt.faction.span,
+            });
+          }
+          break;
+        }
+        case "TransferResourceStmt": {
+          const resInfo = getOwn(resources, stmt.resource.name);
+          if (!resInfo) {
+            diagnostics.push({
+              code: symbols.has(stmt.resource.name) ? "TypeMismatchError" : "UndefinedSymbolError",
+              severity: "error",
+              message: symbols.has(stmt.resource.name)
+                ? `'${stmt.resource.name}' is not a resource.`
+                : `Undefined resource '${stmt.resource.name}'.`,
+              span: stmt.resource.span,
+            });
+          }
+          const amtType = inferExprType(stmt.amount, "none");
+          if (amtType && !isAssignable(TYPE_INT, amtType)) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Resource transfer amount must be 'Int', got '${typeToString(amtType)}'.`,
+              span: stmt.amount.span,
+            });
+          }
+          for (const charRef of [stmt.from, stmt.to]) {
+            const cSym = symbols.get(charRef.name);
+            if (!cSym || cSym.kind !== "Character") {
+              diagnostics.push({
+                code: cSym ? "TypeMismatchError" : "UndefinedSymbolError",
+                severity: "error",
+                message: cSym
+                  ? `Resource transfer expects Character, got ${cSym.kind} '${charRef.name}'.`
+                  : `Undefined character '${charRef.name}'.`,
+                span: charRef.span,
+              });
+            }
+          }
+          if (stmt.inlineOverride && stmt.inlineOverride.reason.trim().length === 0) {
+            diagnostics.push({
+              code: "EmptyOverrideReasonError",
+              severity: "error",
+              message: "Inline override reason cannot be empty.",
+              span: stmt.inlineOverride.reasonSpan,
+            });
+          }
+          break;
+        }
+        case "ConsumeResourceStmt":
+        case "GrantResourceStmt": {
+          const resInfo = getOwn(resources, stmt.resource.name);
+          if (!resInfo) {
+            diagnostics.push({
+              code: symbols.has(stmt.resource.name) ? "TypeMismatchError" : "UndefinedSymbolError",
+              severity: "error",
+              message: symbols.has(stmt.resource.name)
+                ? `'${stmt.resource.name}' is not a resource.`
+                : `Undefined resource '${stmt.resource.name}'.`,
+              span: stmt.resource.span,
+            });
+          }
+          const amtType = inferExprType(stmt.amount, "none");
+          if (amtType && !isAssignable(TYPE_INT, amtType)) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Resource amount must be 'Int', got '${typeToString(amtType)}'.`,
+              span: stmt.amount.span,
+            });
+          }
+          const cSym = symbols.get(stmt.owner.name);
+          if (!cSym || cSym.kind !== "Character") {
+            diagnostics.push({
+              code: cSym ? "TypeMismatchError" : "UndefinedSymbolError",
+              severity: "error",
+              message: cSym
+                ? `Resource statement expects Character, got ${cSym.kind} '${stmt.owner.name}'.`
+                : `Undefined character '${stmt.owner.name}'.`,
+              span: stmt.owner.span,
+            });
           }
           break;
         }

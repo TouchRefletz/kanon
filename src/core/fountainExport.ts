@@ -220,6 +220,18 @@ function formatStructuralNote(stmt: SceneStmt): string | null {
       return `override${stmt.permanent ? " permanent" : ""} ${stmt.law.name} because "${stmt.reason}"`;
     case "AllowStmt":
       return `allow ${stmt.category.name} because "${stmt.reason}"`;
+    case "SetRelationStmt":
+      return `set ${stmt.relation.name}(${stmt.from.name}, ${stmt.to.name})${stmt.actor ? ` by ${stmt.actor.name}` : ""}`;
+    case "JoinFactionStmt":
+      return `join ${stmt.character.name} ${stmt.faction.name}`;
+    case "LeaveFactionStmt":
+      return `leave ${stmt.character.name} ${stmt.faction.name}`;
+    case "TransferResourceStmt":
+      return `transfer ${stmt.resource.name} from ${stmt.from.name} to ${stmt.to.name}`;
+    case "ConsumeResourceStmt":
+      return `consume ${stmt.resource.name} from ${stmt.owner.name}`;
+    case "GrantResourceStmt":
+      return `grant ${stmt.resource.name} to ${stmt.owner.name}`;
     case "ActionStmt":
     case "DialogueStmt":
       return null;

@@ -7,6 +7,7 @@ export type TokenKind =
   | "String"
   | "Int"
   | "Float"
+  | "Duration"
   // Keywords
   | "KwLocation"
   | "KwFact"
@@ -399,6 +400,29 @@ export function tokenize(source: string, file: string): LexResult {
         raw += advance(); // '.'
         while (!isAtEnd() && isDigit(peek())) {
           raw += advance();
+        }
+      }
+      if (!isFloat) {
+        const nextCh = peek();
+        if ((nextCh === "m" || nextCh === "h" || nextCh === "d") && !isIdentPart(peek(1))) {
+          const unit = advance();
+          const durRaw = raw + unit;
+          const durSpan = createSpan(file, start, pos());
+          const parsedInt = Number(raw);
+          if (!Number.isSafeInteger(parsedInt)) {
+            diagnostics.push({
+              code: "LexError",
+              severity: "error",
+              message: `Duration literal '${durRaw}' exceeds safe integer range (±${Number.MAX_SAFE_INTEGER}).`,
+              span: durSpan,
+            });
+          }
+          tokens.push({
+            kind: "Duration",
+            lexeme: durRaw,
+            span: durSpan,
+          });
+          continue;
         }
       }
       const tokSpan = createSpan(file, start, pos());

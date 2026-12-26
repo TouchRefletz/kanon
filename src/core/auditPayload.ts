@@ -351,6 +351,66 @@ export function computeSnapshotDiff(before: Snapshot, after: Snapshot): StateCha
     }
   }
 
+  // Relations
+  if (before.relations || after.relations) {
+    const relIds = new Set([
+      ...Object.keys(before.relations ?? {}),
+      ...Object.keys(after.relations ?? {}),
+    ]);
+    for (const relId of relIds) {
+      const bMap = getOwn(before.relations, relId) ?? {};
+      const aMap = getOwn(after.relations, relId) ?? {};
+      const pairs = new Set([...Object.keys(bMap), ...Object.keys(aMap)]);
+      for (const pair of pairs) {
+        const bVal = getOwn(bMap, pair) ?? null;
+        const aVal = getOwn(aMap, pair) ?? null;
+        if (!valuesEqual(bVal, aVal)) {
+          changes.push({ path: `relations.${relId}.${pair}`, before: bVal, after: aVal });
+        }
+      }
+    }
+  }
+
+  // Factions
+  if (before.factions || after.factions) {
+    const facIds = new Set([
+      ...Object.keys(before.factions ?? {}),
+      ...Object.keys(after.factions ?? {}),
+    ]);
+    for (const facId of facIds) {
+      const bSet = new Set(getOwn(before.factions, facId) ?? []);
+      const aSet = new Set(getOwn(after.factions, facId) ?? []);
+      const members = new Set([...bSet, ...aSet]);
+      for (const m of members) {
+        const bHas = bSet.has(m);
+        const aHas = aSet.has(m);
+        if (bHas !== aHas) {
+          changes.push({ path: `factions.${facId}.${m}`, before: bHas, after: aHas });
+        }
+      }
+    }
+  }
+
+  // Resources
+  if (before.resources || after.resources) {
+    const resIds = new Set([
+      ...Object.keys(before.resources ?? {}),
+      ...Object.keys(after.resources ?? {}),
+    ]);
+    for (const resId of resIds) {
+      const bMap = getOwn(before.resources, resId) ?? {};
+      const aMap = getOwn(after.resources, resId) ?? {};
+      const owners = new Set([...Object.keys(bMap), ...Object.keys(aMap)]);
+      for (const owner of owners) {
+        const bVal = getOwn(bMap, owner) ?? null;
+        const aVal = getOwn(aMap, owner) ?? null;
+        if (bVal !== aVal) {
+          changes.push({ path: `resources.${resId}.${owner}`, before: bVal, after: aVal });
+        }
+      }
+    }
+  }
+
   return changes;
 }
 

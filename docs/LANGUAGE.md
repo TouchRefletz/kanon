@@ -180,6 +180,33 @@ axiom DeadStayDead {
 - `law` can be intentionally suspended with `override`; `axiom` **cannot** be overridden (`CannotOverrideAxiomError`).
 - `series` obligations stay open across episodes until fulfilled or closed by `--finale` (`PendingSeriesObligation`).
 
+- **Clock & Travel Time:** Scenes support `at_time "HH:MM"` (or `"D2 09:30"`), `duration 20m` (`m`/`h`/`d`), `after "SceneA" [+ 10m]`, and `concurrent with "SceneA"` (3-way fork/join merge emitting `ConcurrentMutationConflictError` on conflicting writes). Locations accept weighted `travel = { OtherLoc: 25m }` edges; shortest paths are computed with Dijkstra to enforce `ImpossibleTravel` (overridable) and `UbiquityError` across overlapping scenes. `within(30m, <expr>)` evaluates duration-based temporal laws alongside scene-step `within(N, <expr>)`.
+
+### Relations, Factions & Resources (v0.8.5+)
+
+```kanon
+relation Trust {
+  type = Int
+  default = 0
+  symmetric = false
+  initial = { (Elena, Marcus): 2 }
+}
+
+faction Watch {
+  members = [Elena]
+  description = "Night shift observers."
+}
+
+resource Credits {
+  default = 0
+  min = 0
+  initial = { Elena: 100 }
+}
+```
+
+- Read in expressions/laws with `Trust(Elena, Marcus)`, `in_faction(Elena, Watch)`, and `Credits(Elena)` (plus `prev.Trust(...)`, `prev.in_faction(...)`, `prev.Credits(...)`).
+- Mutate inside scenes with `set Trust(Elena, Marcus) = 5`, `join Marcus Watch`, `leave Elena Watch`, `transfer 25 Credits from Elena to Marcus [override because "..."]`, `consume 10 Credits from Elena`, and `grant 50 Credits to Marcus`.
+
 ### Scenes, Timelines & `@source` Anchors
 
 ```kanon
@@ -248,7 +275,7 @@ Map equality uses `Unaware` normalization: an absent key equals an explicit `Una
 
 ## 6. Built-In Safety Checks & Escape Hatches
 
-- **Physical & Spatial:** `PhysicalTransfer` (cannot teleport items between distant characters), `RemoteItemMutationError`, `CyclicItemContainerError`, `AttachedCharacterMoveError`, `DestroyedItemError`, `EphemeralLocationOccupiedWarning`.
+- **Physical & Spatial:** `PhysicalTransfer` (cannot teleport items or resources between distant characters), `ImpossibleTravelError` (`override ImpossibleTravel`), `UbiquityError`, `ConcurrentMutationConflictError`, `InsufficientResourceError`, `RemoteItemMutationError`, `CyclicItemContainerError`, `AttachedCharacterMoveError`, `DestroyedItemError`, `EphemeralLocationOccupiedWarning`.
 - **Epistemic:** `NoTelepathicKnowledge` (requires `from <Source>` or `observe`), `MissingObservationEvidenceError` (`observe` without `of` requires `via`), `SecretObservationRequiresTargetError`, `BroadcastFalseFactError`, `SelfSourceLearnError`, `EpistemicError`.
 - **Agency & Safety:** `DeadSpeakerError`, `DeadActorError`, `DeadLearnerError`, `DeadAssumeError`, `MaskedSpeakerError`, `DivisionByZeroError`, `NumericOverflowError`, `NullableAccessError`.
 

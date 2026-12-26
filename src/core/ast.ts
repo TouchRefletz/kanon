@@ -40,6 +40,12 @@ export interface CharacterStateBlockNode {
   span: Span;
 }
 
+export interface TravelEdgeNode {
+  target: IdentNode;
+  durationMinutes: number;
+  span: Span;
+}
+
 export interface LocationDecl {
   kind: "LocationDecl";
   id: IdentNode;
@@ -48,6 +54,48 @@ export interface LocationDecl {
   adjacentSpan: Span | null;
   monitors: IdentNode[];
   monitorsSpan: Span | null;
+  travel?: TravelEdgeNode[];
+  travelSpan?: Span | null;
+  span: Span;
+}
+
+export interface RelationInitialEntry {
+  from: IdentNode;
+  to: IdentNode;
+  value: Expr;
+  span: Span;
+}
+
+export interface RelationDecl {
+  kind: "RelationDecl";
+  id: IdentNode;
+  valueType: TypeAnnotationNode;
+  defaultValue: Expr;
+  symmetric: boolean;
+  initial: RelationInitialEntry[];
+  span: Span;
+}
+
+export interface FactionDecl {
+  kind: "FactionDecl";
+  id: IdentNode;
+  members: IdentNode[];
+  description: { value: string; span: Span } | null;
+  span: Span;
+}
+
+export interface ResourceInitialEntry {
+  owner: IdentNode;
+  amount: number;
+  span: Span;
+}
+
+export interface ResourceDecl {
+  kind: "ResourceDecl";
+  id: IdentNode;
+  defaultValue: number;
+  minValue: number;
+  initial: ResourceInitialEntry[];
   span: Span;
 }
 
@@ -357,12 +405,68 @@ export interface BroadcastStmt {
   span: Span;
 }
 
+export interface SetRelationStmt {
+  kind: "SetRelationStmt";
+  relation: IdentNode;
+  from: IdentNode;
+  to: IdentNode;
+  value: Expr;
+  actor?: IdentNode;
+  span: Span;
+}
+
+export interface JoinFactionStmt {
+  kind: "JoinFactionStmt";
+  character: IdentNode;
+  faction: IdentNode;
+  span: Span;
+}
+
+export interface LeaveFactionStmt {
+  kind: "LeaveFactionStmt";
+  character: IdentNode;
+  faction: IdentNode;
+  span: Span;
+}
+
+export interface TransferResourceStmt {
+  kind: "TransferResourceStmt";
+  amount: Expr;
+  resource: IdentNode;
+  from: IdentNode;
+  to: IdentNode;
+  inlineOverride?: InlineOverrideNode;
+  span: Span;
+}
+
+export interface ConsumeResourceStmt {
+  kind: "ConsumeResourceStmt";
+  amount: Expr;
+  resource: IdentNode;
+  owner: IdentNode;
+  span: Span;
+}
+
+export interface GrantResourceStmt {
+  kind: "GrantResourceStmt";
+  amount: Expr;
+  resource: IdentNode;
+  owner: IdentNode;
+  span: Span;
+}
+
 export type SceneStmt =
   | RequiresStmt
   | SetStmt
+  | SetRelationStmt
   | BatchSetStmt
   | MoveStmt
   | TransferStmt
+  | TransferResourceStmt
+  | ConsumeResourceStmt
+  | GrantResourceStmt
+  | JoinFactionStmt
+  | LeaveFactionStmt
   | LearnStmt
   | ObserveStmt
   | AttachStmt
@@ -398,6 +502,10 @@ export interface SceneDecl {
   atLocation?: IdentNode;
   presentCharacters?: IdentNode[];
   presentSpan?: Span;
+  atTime?: { raw: string; minutes: number; span: Span };
+  duration?: { raw: string; minutes: number; span: Span };
+  after?: { sceneName: string; sceneNameSpan: Span; offsetMinutes: number; span: Span };
+  concurrentWith?: { sceneName: string; sceneNameSpan: Span; span: Span };
   sourceAnchor?: SourceAnchorNode;
   statements: SceneStmt[];
   span: Span;
@@ -421,6 +529,9 @@ export type Declaration =
   | ImportDecl
   | ContinuesDecl
   | LocationDecl
+  | RelationDecl
+  | FactionDecl
+  | ResourceDecl
   | FactDecl
   | PersonaDecl
   | TraitDecl
@@ -494,6 +605,7 @@ export type Expr =
       kind: "WithinExpr";
       steps: number;
       stepsSpan: Span;
+      durationMinutes?: number;
       expr: Expr;
       span: Span;
     }

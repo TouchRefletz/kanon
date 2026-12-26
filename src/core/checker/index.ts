@@ -26,6 +26,9 @@ export function check(program: Program): CheckResult {
     items: ctx.initialItems,
     factTruths: ctx.initialFactTruths,
     publicFacts: ctx.initialPublicFacts,
+    ...(Object.keys(ctx.relations).length > 0 ? { relations: ctx.initialRelations } : {}),
+    ...(Object.keys(ctx.factions).length > 0 ? { factions: ctx.initialFactions } : {}),
+    ...(Object.keys(ctx.resources).length > 0 ? { resources: ctx.initialResources } : {}),
   };
 
   return {
@@ -36,6 +39,10 @@ export function check(program: Program): CheckResult {
       ephemeralLocations: ctx.ephemeralLocations,
       locationAdjacency: ctx.locationAdjacency,
       locationMonitors: ctx.locationMonitors,
+      locationTravel: ctx.locationTravel,
+      relations: ctx.relations,
+      factions: ctx.factions,
+      resources: ctx.resources,
       facts: ctx.facts,
       derivedFactOrder: ctx.derivedFactOrder,
       personas: ctx.personas,

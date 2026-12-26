@@ -1475,5 +1475,203 @@ export function executeCoreStmt(
           );
           break;
         }
+        case "SetRelationStmt": {
+          const relInfo = getOwn(program.relations, stmt.relation.name);
+          if (!relInfo) break;
+          if (stmt.actor) {
+            const actorInfo = resolveSceneActor(stmt.actor, stmt.span, "set");
+            if (!actorInfo) break;
+          }
+          const val = evaluateExpr(stmt.value, program, prevSnap, currSnap, undefined, undefined, liveTraceCtx);
+          if (!currSnap.relations) currSnap.relations = {};
+          let relMap = getOwn(currSnap.relations, relInfo.id);
+          if (!relMap) {
+            relMap = {};
+            setOwn(currSnap.relations, relInfo.id, relMap);
+          }
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : null;
+          setOwn(relMap, `${stmt.from.name}->${stmt.to.name}`, val as RuntimeValue);
+          if (relInfo.symmetric) {
+            setOwn(relMap, `${stmt.to.name}->${stmt.from.name}`, val as RuntimeValue);
+          }
+          recordBlame(`${relInfo.id}(${stmt.from.name}->${stmt.to.name})`, stmt.span, sceneIdx);
+          syncSceneFacts(stmt.span);
+          sceneStepLog.push(`[set] ${relInfo.id}(${stmt.from.name}, ${stmt.to.name}) = ${JSON.stringify(val)}`);
+          if (beforeStep) checkStepLaws(stmt.span, beforeStep);
+          break;
+        }
+        case "JoinFactionStmt": {
+          if (!hasOwn(program.factions, stmt.faction.name)) break;
+          if (!currSnap.factions) currSnap.factions = {};
+          let members = getOwn(currSnap.factions, stmt.faction.name);
+          if (!members) {
+            members = [];
+            setOwn(currSnap.factions, stmt.faction.name, members);
+          }
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : null;
+          if (!members.includes(stmt.character.name)) {
+            members.push(stmt.character.name);
+            members.sort();
+          }
+          recordBlame(`in_faction(${stmt.character.name}, ${stmt.faction.name})`, stmt.span, sceneIdx);
+          syncSceneFacts(stmt.span);
+          sceneStepLog.push(`[join] ${stmt.character.name} -> ${stmt.faction.name}`);
+          if (beforeStep) checkStepLaws(stmt.span, beforeStep);
+          break;
+        }
+        case "LeaveFactionStmt": {
+          if (!hasOwn(program.factions, stmt.faction.name)) break;
+          if (!currSnap.factions) currSnap.factions = {};
+          const members = getOwn(currSnap.factions, stmt.faction.name);
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : null;
+          if (members) {
+            const idx = members.indexOf(stmt.character.name);
+            if (idx >= 0) members.splice(idx, 1);
+          }
+          recordBlame(`in_faction(${stmt.character.name}, ${stmt.faction.name})`, stmt.span, sceneIdx);
+          syncSceneFacts(stmt.span);
+          sceneStepLog.push(`[leave] ${stmt.character.name} <- ${stmt.faction.name}`);
+          if (beforeStep) checkStepLaws(stmt.span, beforeStep);
+          break;
+        }
+        case "TransferResourceStmt": {
+          const resInfo = getOwn(program.resources, stmt.resource.name);
+          const fromCh = getOwn(currSnap.characters, stmt.from.name);
+          const toCh = getOwn(currSnap.characters, stmt.to.name);
+          if (!resInfo || !fromCh || !toCh) break;
+          const amount = Number(
+            evaluateExpr(stmt.amount, program, prevSnap, currSnap, undefined, undefined, liveTraceCtx),
+          );
+          if (!Number.isSafeInteger(amount) || amount < 0) {
+            diagnostics.push({
+              code: "InsufficientResourceError",
+              severity: "error",
+              message: `Invalid resource transfer amount ${amount} for '${resInfo.id}' in scene "${scene.name}".`,
+              span: stmt.amount.span,
+              hint: "Transfer amount must be a non-negative integer.",
+            });
+            break;
+          }
+          if (!currSnap.resources) currSnap.resources = {};
+          let resMap = getOwn(currSnap.resources, resInfo.id);
+          if (!resMap) {
+            resMap = {};
+            setOwn(currSnap.resources, resInfo.id, resMap);
+          }
+          const fromBal = getOwn(resMap, stmt.from.name) ?? resInfo.defaultValue;
+          const toBal = getOwn(resMap, stmt.to.name) ?? resInfo.defaultValue;
+          if (fromBal - amount < resInfo.minValue) {
+            diagnostics.push({
+              code: "InsufficientResourceError",
+              severity: "error",
+              message: `Cannot transfer ${amount} ${resInfo.id} from '${stmt.from.name}' (balance: ${fromBal}, min: ${resInfo.minValue}) in scene "${scene.name}".`,
+              span: stmt.span,
+              hint: `Ensure '${stmt.from.name}' holds at least ${amount + resInfo.minValue} ${resInfo.id} before transferring.`,
+            });
+            break;
+          }
+          const physicalViolation = !toCh.alive
+            ? `recipient '${stmt.to.name}' is deceased`
+            : fromCh.location !== null && toCh.location !== null && fromCh.location !== toCh.location
+              ? `'${stmt.from.name}' (${fromCh.location}) and '${stmt.to.name}' (${toCh.location}) are at different locations`
+              : null;
+          if (physicalViolation && !permanentlyOverridden.has("PhysicalTransfer")) {
+            if (stmt.inlineOverride) {
+              const inlineEntry = makeInlineOverrideEntry("PhysicalTransfer", stmt.inlineOverride);
+              recordOverrideUse(inlineEntry, BUILTIN_LAWS.PhysicalTransfer, currSnap, currSnap, [], stmt.span.start.offset);
+            } else {
+              const ov = sceneOverrides.get("PhysicalTransfer");
+              if (ov && !ov.redundant) {
+                recordOverrideUse(ov, BUILTIN_LAWS.PhysicalTransfer, currSnap, currSnap, [], stmt.span.start.offset);
+              } else {
+                diagnostics.push({
+                  code: "LawViolationError",
+                  severity: "error",
+                  message: `Scene "${scene.name}" violates built-in law 'PhysicalTransfer': ${physicalViolation}.`,
+                  span: stmt.span,
+                  hint: `Move both characters to the same location, add inline \`override because "..."\`, or add \`override PhysicalTransfer because "..."\`.`,
+                });
+              }
+            }
+          }
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : null;
+          setOwn(resMap, stmt.from.name, fromBal - amount);
+          setOwn(resMap, stmt.to.name, toBal + amount);
+          recordBlame(`${resInfo.id}(${stmt.from.name})`, stmt.span, sceneIdx);
+          recordBlame(`${resInfo.id}(${stmt.to.name})`, stmt.span, sceneIdx);
+          syncSceneFacts(stmt.span);
+          sceneStepLog.push(`[transfer] ${amount} ${resInfo.id}: ${stmt.from.name} -> ${stmt.to.name}`);
+          if (beforeStep) checkStepLaws(stmt.span, beforeStep);
+          break;
+        }
+        case "ConsumeResourceStmt": {
+          const resInfo = getOwn(program.resources, stmt.resource.name);
+          if (!resInfo) break;
+          const amount = Number(
+            evaluateExpr(stmt.amount, program, prevSnap, currSnap, undefined, undefined, liveTraceCtx),
+          );
+          if (!Number.isSafeInteger(amount) || amount < 0) {
+            diagnostics.push({
+              code: "InsufficientResourceError",
+              severity: "error",
+              message: `Invalid resource consume amount ${amount} for '${resInfo.id}' in scene "${scene.name}".`,
+              span: stmt.amount.span,
+            });
+            break;
+          }
+          if (!currSnap.resources) currSnap.resources = {};
+          let resMap = getOwn(currSnap.resources, resInfo.id);
+          if (!resMap) {
+            resMap = {};
+            setOwn(currSnap.resources, resInfo.id, resMap);
+          }
+          const curBal = getOwn(resMap, stmt.owner.name) ?? resInfo.defaultValue;
+          if (curBal - amount < resInfo.minValue) {
+            diagnostics.push({
+              code: "InsufficientResourceError",
+              severity: "error",
+              message: `Cannot consume ${amount} ${resInfo.id} from '${stmt.owner.name}' (balance: ${curBal}, min: ${resInfo.minValue}) in scene "${scene.name}".`,
+              span: stmt.span,
+            });
+            break;
+          }
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : null;
+          setOwn(resMap, stmt.owner.name, curBal - amount);
+          recordBlame(`${resInfo.id}(${stmt.owner.name})`, stmt.span, sceneIdx);
+          syncSceneFacts(stmt.span);
+          sceneStepLog.push(`[consume] ${amount} ${resInfo.id} from ${stmt.owner.name}`);
+          if (beforeStep) checkStepLaws(stmt.span, beforeStep);
+          break;
+        }
+        case "GrantResourceStmt": {
+          const resInfo = getOwn(program.resources, stmt.resource.name);
+          if (!resInfo) break;
+          const amount = Number(
+            evaluateExpr(stmt.amount, program, prevSnap, currSnap, undefined, undefined, liveTraceCtx),
+          );
+          if (!Number.isSafeInteger(amount) || amount < 0) {
+            diagnostics.push({
+              code: "InsufficientResourceError",
+              severity: "error",
+              message: `Invalid resource grant amount ${amount} for '${resInfo.id}' in scene "${scene.name}".`,
+              span: stmt.amount.span,
+            });
+            break;
+          }
+          if (!currSnap.resources) currSnap.resources = {};
+          let resMap = getOwn(currSnap.resources, resInfo.id);
+          if (!resMap) {
+            resMap = {};
+            setOwn(currSnap.resources, resInfo.id, resMap);
+          }
+          const curBal = getOwn(resMap, stmt.owner.name) ?? resInfo.defaultValue;
+          const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : null;
+          setOwn(resMap, stmt.owner.name, curBal + amount);
+          recordBlame(`${resInfo.id}(${stmt.owner.name})`, stmt.span, sceneIdx);
+          syncSceneFacts(stmt.span);
+          sceneStepLog.push(`[grant] ${amount} ${resInfo.id} to ${stmt.owner.name}`);
+          if (beforeStep) checkStepLaws(stmt.span, beforeStep);
+          break;
+        }
       }
 }

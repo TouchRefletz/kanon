@@ -41,6 +41,15 @@ import {
 } from "../stateCheckpoint.js";
 import type { EpistemicState, RuntimeValue } from "../types.js";
 import {
+  checkConcurrentUbiquity,
+  computeShortestTravelMinutes,
+  formatMinutesAsClock,
+  intervalsOverlap,
+  mergeConcurrentSnapshots,
+  resolveSceneTime,
+  type SceneTimeInterval,
+} from "./clock.js";
+import {
   executeBroadcastStmt,
   executeForgetStmt,
   executeLearnStmt,
@@ -301,6 +310,30 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     }
     for (const [fId, fPub] of Object.entries(cpSnap.publicFacts)) {
       if (hasOwn(program.facts, fId)) setOwn(targetSnap.publicFacts, fId, fPub);
+    }
+    if (cpSnap.clockMinutes !== undefined) {
+      targetSnap.clockMinutes = cpSnap.clockMinutes;
+    }
+    if (cpSnap.relations) {
+      if (!targetSnap.relations) targetSnap.relations = {};
+      for (const [relId, map] of Object.entries(cpSnap.relations)) {
+        if (!hasOwn(program.relations, relId)) continue;
+        setOwn(targetSnap.relations, relId, cloneRecord(map));
+      }
+    }
+    if (cpSnap.factions) {
+      if (!targetSnap.factions) targetSnap.factions = {};
+      for (const [facId, members] of Object.entries(cpSnap.factions)) {
+        if (!hasOwn(program.factions, facId)) continue;
+        setOwn(targetSnap.factions, facId, [...members]);
+      }
+    }
+    if (cpSnap.resources) {
+      if (!targetSnap.resources) targetSnap.resources = {};
+      for (const [resId, map] of Object.entries(cpSnap.resources)) {
+        if (!hasOwn(program.resources, resId)) continue;
+        setOwn(targetSnap.resources, resId, cloneRecord(map));
+      }
     }
   };
 
@@ -634,6 +667,11 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
   }
 
   let prevSnap = initSnap;
+  const preSceneSnapshots = new Map<string, Snapshot>();
+  const postSceneSnapshots = new Map<string, Snapshot>();
+  const sceneIntervals = new Map<string, SceneTimeInterval>();
+  const lastTimedLocation = new Map<string, { loc: string; endMin: number; sceneName: string }>();
+  let prevTimedInterval: SceneTimeInterval | null = null;
   const sceneOverridesByScene: Map<string, SceneOverrideEntry>[] = [];
   const collectOverrideParticipants = (
     stateDiff: ReturnType<typeof computeSnapshotDiff>,
@@ -720,8 +758,26 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     const timelineTag: "flashback" | "flashforward" | "recount" | undefined =
       scene.timeline === "main" ? undefined : scene.timeline;
     const isTargetScene = sceneIdx >= targetStartSceneIndex;
-    const baseSnap = isIsolatedTimeline && scene.fromInitial ? initSnap : prevSnap;
+    const concurrentTarget =
+      !isIsolatedTimeline && scene.concurrentWith
+        ? scene.concurrentWith.sceneName
+        : null;
+    const concurrentBaseSnap =
+      concurrentTarget !== null ? preSceneSnapshots.get(concurrentTarget) ?? null : null;
+    const baseSnap =
+      isIsolatedTimeline && scene.fromInitial
+        ? initSnap
+        : concurrentBaseSnap ?? prevSnap;
+    const sceneInterval: SceneTimeInterval | null = !isIsolatedTimeline
+      ? resolveSceneTime(scene, prevTimedInterval, sceneIntervals, diagnostics)
+      : null;
+    if (!isIsolatedTimeline) {
+      preSceneSnapshots.set(scene.name, cloneSnapshot(baseSnap, scene.name));
+    }
     const currSnap = cloneSnapshot(baseSnap, scene.name);
+    if (sceneInterval) {
+      currSnap.clockMinutes = sceneInterval.endMin;
+    }
 
     // Clone monotonic latches on isolated timelines so flashback/flashforward NEVER leaks to main timeline
     const sceneFactLatches = isIsolatedTimeline
@@ -735,7 +791,8 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     const activeCheckpoints = isIsolatedTimeline
       ? new Map<string, SavedCheckpoint>()
       : mainCheckpoints;
-    let sceneEvalPrevSnap: Snapshot = isIsolatedTimeline ? currSnap : prevSnap;
+    let sceneEvalPrevSnap: Snapshot =
+      isIsolatedTimeline || concurrentBaseSnap ? baseSnap : prevSnap;
     let rewoundInScene = false;
     const sceneTouchedFacts = new Set<string>();
     const sceneTouchedItems = new Set<string>();
@@ -1581,7 +1638,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         continue;
       }
 
-      const evalPrevSnap = isIsolatedTimeline || rewoundInScene ? sceneEvalPrevSnap : prevSnap;
+      const evalPrevSnap = isIsolatedTimeline || rewoundInScene || concurrentBaseSnap ? sceneEvalPrevSnap : prevSnap;
       const tracker = vacuityTrackers.get(law.id)!;
       tracker.evaluatedCount += 1;
 
@@ -2153,16 +2210,133 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
       });
     }
     if (!isIsolatedTimeline) {
-      eagerLatchOnceExprs(currSnap, sceneIdx, mainOnceLatches);
-      mainSnapshots.push(currSnap);
+      const branchSnap = cloneSnapshot(currSnap, scene.name);
+      postSceneSnapshots.set(scene.name, branchSnap);
+
+      if (sceneInterval) {
+        for (const [otherName, otherInterval] of sceneIntervals.entries()) {
+          if (intervalsOverlap(sceneInterval, otherInterval)) {
+            const otherSnap = postSceneSnapshots.get(otherName);
+            if (otherSnap) {
+              checkConcurrentUbiquity(
+                otherSnap,
+                branchSnap,
+                otherName,
+                scene.name,
+                scene.span,
+                program,
+                diagnostics,
+              );
+            }
+          }
+        }
+        if (Object.keys(program.locationTravel).length > 0) {
+          for (const charId of Object.keys(program.characterMeta)) {
+            const ch = getOwn(branchSnap.characters, charId);
+            if (!ch || !ch.alive || ch.location === null) continue;
+            const prevLocInfo = lastTimedLocation.get(charId);
+            if (!prevLocInfo) continue;
+            if (sceneInterval.startMin < prevLocInfo.endMin) continue; // Handled by UbiquityError
+            if (ch.location === prevLocInfo.loc) continue;
+            const requiredMin = computeShortestTravelMinutes(
+              prevLocInfo.loc,
+              ch.location,
+              program.locationTravel,
+            );
+            const elapsedMin = sceneInterval.startMin - prevLocInfo.endMin;
+            if (requiredMin !== null && elapsedMin < requiredMin) {
+              if (permanentlyOverridden.has("ImpossibleTravel")) {
+                continue;
+              }
+              const ov = sceneOverrides.get("ImpossibleTravel");
+              if (ov && !ov.redundant) {
+                recordOverrideUse(ov, BUILTIN_LAWS.ImpossibleTravel, prevSnap, branchSnap, [], scene.span.start.offset);
+              } else {
+                diagnostics.push({
+                  code: "ImpossibleTravelError",
+                  severity: "error",
+                  message: `Impossible travel for '${charId}' in scene "${scene.name}": moving from '${prevLocInfo.loc}' (${formatMinutesAsClock(prevLocInfo.endMin)} in "${prevLocInfo.sceneName}") to '${ch.location}' (${formatMinutesAsClock(sceneInterval.startMin)}) takes at least ${requiredMin}m, but only ${elapsedMin}m elapsed.`,
+                  span: scene.span,
+                  hint: `Adjust 'at_time' / 'after', shorten 'location.travel', or add \`override ImpossibleTravel because "..."\`.`,
+                });
+              }
+            }
+          }
+        }
+        for (const charId of Object.keys(program.characterMeta)) {
+          const ch = getOwn(branchSnap.characters, charId);
+          if (!ch || !ch.alive || ch.location === null) continue;
+          const prevLocInfo = lastTimedLocation.get(charId);
+          if (!prevLocInfo || sceneInterval.endMin >= prevLocInfo.endMin) {
+            lastTimedLocation.set(charId, {
+              loc: ch.location,
+              endMin: sceneInterval.endMin,
+              sceneName: scene.name,
+            });
+          }
+        }
+        sceneIntervals.set(scene.name, sceneInterval);
+        if (!prevTimedInterval || sceneInterval.endMin > prevTimedInterval.endMin) {
+          prevTimedInterval = sceneInterval;
+        }
+      }
+
+      let finalSnap = currSnap;
+      if (concurrentTarget !== null && concurrentBaseSnap !== null) {
+        if (!sceneInterval) {
+          const otherSnap = postSceneSnapshots.get(concurrentTarget);
+          if (otherSnap) {
+            checkConcurrentUbiquity(
+              otherSnap,
+              branchSnap,
+              concurrentTarget,
+              scene.name,
+              scene.span,
+              program,
+              diagnostics,
+            );
+          }
+        }
+        finalSnap = mergeConcurrentSnapshots(
+          concurrentBaseSnap,
+          prevSnap,
+          branchSnap,
+          concurrentTarget,
+          scene.name,
+          scene.span,
+          diagnostics,
+        );
+        if (sceneInterval) {
+          finalSnap.clockMinutes = Math.max(
+            finalSnap.clockMinutes ?? sceneInterval.endMin,
+            sceneInterval.endMin,
+          );
+        }
+        syncDerivedFactsAndDegrade(
+          finalSnap,
+          null,
+          sceneIdx,
+          false,
+          mainFactLatches,
+          mainOnceLatches,
+          mainSnapshots,
+          sceneIdx,
+        );
+      }
+
+      if (finalSnap !== currSnap) {
+        snapshots[snapshots.length - 1] = finalSnap;
+      }
+      eagerLatchOnceExprs(finalSnap, sceneIdx, mainOnceLatches);
+      mainSnapshots.push(finalSnap);
       mainSnapshotSceneIndices.push(sceneIdx);
       mainSceneEntries.push({
         sceneIdx,
         scene,
         mainSnapIdx: mainSnapshots.length - 1,
-        evalPrevSnap: rewoundInScene ? sceneEvalPrevSnap : prevSnap,
+        evalPrevSnap: rewoundInScene ? sceneEvalPrevSnap : concurrentBaseSnap ?? prevSnap,
       });
-      prevSnap = currSnap;
+      prevSnap = finalSnap;
     }
   }
 

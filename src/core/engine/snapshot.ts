@@ -27,13 +27,38 @@ export function cloneSnapshot(snap: Snapshot, nextSceneName: string): Snapshot {
       custom: cloneRecord(it.custom),
     });
   }
+  let relations: Snapshot["relations"];
+  if (snap.relations) {
+    relations = {};
+    for (const [relId, map] of Object.entries(snap.relations)) {
+      setOwn(relations, relId, cloneRecord(map));
+    }
+  }
+  let factions: Snapshot["factions"];
+  if (snap.factions) {
+    factions = {};
+    for (const [facId, members] of Object.entries(snap.factions)) {
+      setOwn(factions, facId, [...members]);
+    }
+  }
+  let resources: Snapshot["resources"];
+  if (snap.resources) {
+    resources = {};
+    for (const [resId, map] of Object.entries(snap.resources)) {
+      setOwn(resources, resId, cloneRecord(map));
+    }
+  }
   return {
     sceneName: nextSceneName,
+    ...(snap.clockMinutes !== undefined ? { clockMinutes: snap.clockMinutes } : {}),
     world: cloneRecord(snap.world),
     characters,
     items,
     factTruths: cloneRecord(snap.factTruths),
     publicFacts: cloneRecord(snap.publicFacts),
+    ...(relations ? { relations } : {}),
+    ...(factions ? { factions } : {}),
+    ...(resources ? { resources } : {}),
   };
 }
 

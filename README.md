@@ -16,7 +16,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.8.0-EF4444?style=flat-square&labelColor=18181B" alt="Version v0.8.0" />
+  <img src="https://img.shields.io/badge/version-v0.8.5-EF4444?style=flat-square&labelColor=18181B" alt="Version v0.8.5" />
   <a href="https://github.com/TouchRefletz/kanon/actions/workflows/ci.yml">
     <img src="https://github.com/TouchRefletz/kanon/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
   </a>
@@ -220,7 +220,10 @@ scene "Midnight_Handoff" {
 | :--- | :--- | :--- |
 | `import` | Pull in shared bible modules (`.kn`) | Cycle-safe, OS-normalized path resolution |
 | `continues` | Inherit canon state across episodes | Accepts another `.kn` file or a `.kanon-state.json` checkpoint |
-| `location` / `ephemeral location` | Spatial graph nodes (or temporary episode-only locations) | `adjacent = [...]`, `monitors = [...]`; warns if occupied at episode end (`--strict`/`--finale` error) |
+| `location` / `ephemeral location` | Spatial graph nodes (or temporary episode-only locations) | `adjacent = [...]`, `monitors = [...]`, `travel = { Loc: 25m }` (Dijkstra); warns if occupied at episode end (`--strict`/`--finale` error) |
+| `relation` | Directed or symmetric character relations | `type = Int\|Float\|Bool\|String`, `default`, `symmetric`, `initial = { (A, B): val }` |
+| `faction` | Dynamic groups/factions of characters | `members = [...]`, `description`; read via `in_faction(Char, Faction)` |
+| `resource` | Fungible quantitative resources | `default`, `min`, `initial = { Char: 10 }`; read via `<Res>(Char)` |
 | `fact` / `event fact` | World truths & observable events | `truth`, `public`, `common`, `known_by`, `keywords`, derived truth expressions |
 | `character` | Actors with static & mutable state | `name`, `bio`, `arc`, `goal`, `const`, `state { alive, location, knowledge, var ... }` |
 | `persona` | Masked identities / alter egos | Hides civil identities from unauthorized audit contexts |
@@ -228,7 +231,7 @@ scene "Midnight_Handoff" {
 | `item` | Tracked physical props & clues | `owner`, `container`, `location`, `secret`, `name`, `keywords`, `destroyed` |
 | `world` | Global mutable state | Typed variables (`Bool`, `Int`, `Float`, `String`, optionals) |
 | `law` / `axiom` | Hard invariants & temporal obligations | `scope = step \| scene \| series` (`on step \| scene \| series`), supports `prev.*` in `step` & `scene` |
-| `scene` | Narrative execution block | Supports `@source L<start>-L<end>`, `flashback scene`, `flashforward scene`, and `recount scene ... by <Witness>` |
+| `scene` | Narrative execution block | Supports `@source L<start>-L<end>`, `at_time`, `duration`, `after`, `concurrent with`, `flashback scene`, `flashforward scene`, and `recount scene ... by <Witness>` |
 
 ### Scene Commands
 
@@ -238,7 +241,9 @@ scene "Midnight_Handoff" {
 | `set <target> = <expr> [by <Actor>]` | Mutates world, character, or item state; supports batch `set [A, B].f = v` |
 | `move <entity> to <location>` | Moves characters (and coupled `attached_to` entities via BFS) or unowned items; blocks moving attached chars directly |
 | `attach <entities> to <host>` / `detach <entities>` | Couples/uncouples entities to move automatically with a host |
-| `transfer <item> to <owner\|container>` | Transfers ownership or nests items inside containers (`PhysicalTransfer` checked) |
+| `transfer <item> to <owner\|container>` | Transfers items or fungible resources (`transfer <n> <Res> from <A> to <B>`) (`PhysicalTransfer` checked) |
+| `consume` / `grant` | `consume <n> <Res> from <Char>` / `grant <n> <Res> to <Char>` (checks `min` floor) |
+| `join` / `leave` | `join <Char> <Faction>` / `leave <Char> <Faction>` |
 | `destroy <item> [by <Actor>]` | Marks an item as destroyed and releases contained items to its previous location |
 | `learn <char> <fact> as <state> [from <source> [via "<channel>"]]` | Records epistemic updates with provenance (`NoTelepathicKnowledge` checked) |
 | `observe <char> <fact> [as <state>] [of <target>] [via "<evidence>"]` | Records direct in-scene discovery (`via` required without `of`; secrets require `of <target>`) |
@@ -254,7 +259,7 @@ scene "Midnight_Handoff" {
 
 - **Epistemic states:** `Knows`, `KnowsFalse`, `Believes`, `Disbelieves`, `Suspects`, `Unaware` (structural equality with `Unaware` normalization).
 - **Logical & temporal operators:** `implies` (lowest precedence, right-associative, short-circuiting), `prev.*`, `forall`, `exists`, `count`, `once`, `eventually`, `within`.
-- **Built-in physical/narrative laws:** `PhysicalTransfer`, `NoTelepathicKnowledge`, `DeadSpeakerError`, `DivisionByZeroError`, `NumericOverflowError`.
+- **Built-in physical/narrative laws:** `PhysicalTransfer`, `NoTelepathicKnowledge`, `ImpossibleTravel` (Dijkstra weighted travel time), `UbiquityError`, `DeadSpeakerError`, `DivisionByZeroError`, `NumericOverflowError`.
 - **Static & runtime safety:** Unicode identifiers (full support for accented names), static null-safety with narrowing and optional chaining (`?.`), prototype-pollution isolation, and CRLF/LF-normalized content hashing.
 
 ---
