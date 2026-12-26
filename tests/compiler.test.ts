@@ -18,15 +18,24 @@ describe("Kanon Compiler & Runtime", () => {
       /from\s+["'](?:fs|path|crypto|os|child_process)["']/,
       /\bfetch\s*\(/,
     ];
-    const files = readdirSync(CORE_DIR).filter((f) => f.endsWith(".ts"));
-    assert.ok(files.length > 0, "Expected TypeScript files in src/core");
-    for (const file of files) {
-      const content = readFileSync(join(CORE_DIR, file), "utf8");
+    const collectTs = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) out.push(...collectTs(full));
+        else if (entry.isFile() && entry.name.endsWith(".ts")) out.push(full);
+      }
+      return out;
+    };
+    const files = collectTs(CORE_DIR);
+    assert.ok(files.length >= 10, "Expected modular TypeScript files in src/core");
+    for (const fullPath of files) {
+      const content = readFileSync(fullPath, "utf8");
       for (const re of forbidden) {
         assert.equal(
           re.test(content),
           false,
-          `Purity violation in src/core/${file}: matched ${re}`,
+          `Purity violation in ${fullPath}: matched ${re}`,
         );
       }
     }

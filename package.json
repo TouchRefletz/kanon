@@ -1,6 +1,6 @@
 {
   "name": "kanon",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Deterministic narrative continuity verification language (.kn) and semantic screenplay auditor",
   "type": "module",
   "license": "MIT",

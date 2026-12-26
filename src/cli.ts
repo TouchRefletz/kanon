@@ -64,7 +64,7 @@ import {
 import { createFsModuleResolver } from "./fs/moduleResolverFs.js";
 import { readStateCheckpointFromDisk } from "./fs/stateFs.js";
 
-const VERSION = "0.7.0";
+const VERSION = "0.7.1";
 
 const ANSI = {
   reset: "\x1b[0m",

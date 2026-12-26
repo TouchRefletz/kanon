@@ -16,7 +16,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.7.0-EF4444?style=flat-square&labelColor=18181B" alt="Version v0.7.0" />
+  <img src="https://img.shields.io/badge/version-v0.7.1-EF4444?style=flat-square&labelColor=18181B" alt="Version v0.7.1" />
   <a href="https://github.com/TouchRefletz/kanon/actions/workflows/ci.yml">
     <img src="https://github.com/TouchRefletz/kanon/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
   </a>
@@ -366,8 +366,10 @@ kanon/
 │   │   ├── lexer.ts           # Unicode-aware tokenizer
 │   │   ├── parser.ts          # Recursive-descent parser → AST
 │   │   ├── ast.ts             # AST node definitions
-│   │   ├── checker.ts         # Type-checker, null-narrowing & static validation
-│   │   ├── engine.ts          # Scene executor, time-loops, laws & epistemic state
+│   │   ├── checker/           # Modular type-checker (types, decls, exprs, stmts, index)
+│   │   ├── engine/            # Modular scene executor (types, snapshot, eval, epistemic, statements, temporalLaws, index)
+│   │   ├── checker.ts         # Public facade re-exporting ./checker/index.js
+│   │   ├── engine.ts          # Public facade re-exporting ./engine/index.js
 │   │   ├── compiler.ts        # High-level compile pipeline & Markdown state formatter
 │   │   ├── stateCheckpoint.ts # kanon.state.v1 serialization & drift validation
 │   │   ├── sourceParser.ts    # .fountain & .md/wiki-transcript scene slice parser
