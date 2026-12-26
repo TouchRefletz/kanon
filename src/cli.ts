@@ -65,7 +65,7 @@ import { createFsModuleResolver } from "./fs/moduleResolverFs.js";
 import { readStateCheckpointFromDisk } from "./fs/stateFs.js";
 import { startLspServer } from "./lsp/server.js";
 
-const VERSION = "0.8.5";
+const VERSION = "0.9.0";
 
 const ANSI = {
   reset: "\x1b[0m",

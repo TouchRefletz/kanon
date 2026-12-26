@@ -4,6 +4,7 @@ import type {
   AssumeStmt,
   AttachStmt,
   BatchSetStmt,
+  BeliefEntryNode,
   BinaryOp,
   BroadcastStmt,
   BroadcastTarget,
@@ -13,6 +14,7 @@ import type {
   CheckpointStmt,
   ConsumeResourceStmt,
   ContinuesDecl,
+  DeceiveStmt,
   Declaration,
   DestroyStmt,
   DetachStmt,
@@ -27,6 +29,7 @@ import type {
   GrantResourceStmt,
   IdentNode,
   ImportDecl,
+  InferStmt,
   InlineOverrideNode,
   ItemDecl,
   JoinFactionStmt,
@@ -301,7 +304,9 @@ export function parse(
       (tok.lexeme === "join" ||
         tok.lexeme === "leave" ||
         tok.lexeme === "consume" ||
-        tok.lexeme === "grant"));
+        tok.lexeme === "grant" ||
+        tok.lexeme === "infer" ||
+        tok.lexeme === "deceive"));
 
   const isSceneStmtKeyword = (kind: TokenKind): boolean =>
     kind === "KwRequires" ||
@@ -532,6 +537,33 @@ export function parse(
           optional ? "property name after '?.'" : "property name after '.'",
         );
         if (!property) return null;
+        if (!optional && property.name === "thinks" && match("LParen")) {
+          const inner = parseExpr();
+          if (!inner) return null;
+          const rparen = expect("RParen", "Expected ')' after argument to 'thinks(...)'.");
+          if (!rparen) return null;
+          if (
+            inner.kind !== "IndexExpr" ||
+            inner.object.kind !== "MemberExpr" ||
+            inner.object.property.name !== "knowledge" ||
+            inner.object.optional
+          ) {
+            error(
+              rparen,
+              "Invalid argument to '.thinks(...)'.",
+              "Syntax: `<Observer>.thinks(<Target>.knowledge[<Fact>])`.",
+            );
+            return null;
+          }
+          expr = {
+            kind: "ThinksExpr",
+            observer: expr,
+            target: inner.object.object,
+            fact: inner.index,
+            span: mergeSpans(expr.span, rparen.span),
+          };
+          continue;
+        }
         expr = {
           kind: "MemberExpr",
           object: expr,
@@ -1473,6 +1505,8 @@ export function parse(
     const builtIns: CharacterStateFieldNode[] = [];
     let knowledge: KnowledgeEntryNode[] | null = null;
     let knowledgeSpan: Token["span"] | null = null;
+    let beliefs: BeliefEntryNode[] | null = null;
+    let beliefsSpan: Token["span"] | null = null;
     const customVars: FieldDeclNode[] = [];
 
     while (!isAtEnd() && !check("RBrace")) {
@@ -1526,6 +1560,58 @@ export function parse(
             knowledgeSpan = mergeSpans(field.span, parsedMap.span);
           }
         }
+      } else if (field.name === "beliefs") {
+        const lbrace = expect("LBrace", "Expected '{' to start 'beliefs' map.");
+        if (!lbrace) continue;
+        const entries: BeliefEntryNode[] = [];
+        while (!isAtEnd() && !check("RBrace")) {
+          skipOptionalCommas();
+          if (check("RBrace")) break;
+          const targetId = expectIdent("target character in 'beliefs'");
+          if (!targetId) {
+            advance();
+            continue;
+          }
+          if (!expect("Colon", `Expected ':' after '${targetId.name}' in 'beliefs'.`)) continue;
+          const innerOpen = expect("LBrace", `Expected '{' for belief map of '${targetId.name}'.`);
+          if (!innerOpen) continue;
+          while (!isAtEnd() && !check("RBrace")) {
+            skipOptionalCommas();
+            if (check("RBrace")) break;
+            const factId = expectIdent("fact in 'beliefs'");
+            if (!factId) {
+              advance();
+              continue;
+            }
+            if (!expect("Colon", `Expected ':' after fact '${factId.name}' in 'beliefs'.`)) continue;
+            const stateId = expectIdent("epistemic state in 'beliefs'");
+            if (stateId) {
+              entries.push({
+                target: targetId,
+                fact: factId,
+                state: stateId,
+                span: mergeSpans(factId.span, stateId.span),
+              });
+            }
+            skipOptionalCommas();
+          }
+          expect("RBrace", `Expected '}' to close belief map for '${targetId.name}'.`);
+          skipOptionalCommas();
+        }
+        const rb = expect("RBrace", "Expected '}' to close 'beliefs' map.");
+        const mapSpan = mergeSpans(lbrace.span, rb ? rb.span : previous().span);
+        if (beliefsSpan) {
+          diagnostics.push({
+            code: "DuplicateSymbolError",
+            severity: "error",
+            message: "Duplicate 'beliefs' block in character 'state'.",
+            span: field.span,
+            related: [{ message: "Previous 'beliefs' block is here.", span: beliefsSpan }],
+          });
+        } else {
+          beliefs = entries;
+          beliefsSpan = mapSpan;
+        }
       } else {
         const value = parseExpr();
         if (value) {
@@ -1544,6 +1630,7 @@ export function parse(
       builtIns,
       knowledge,
       knowledgeSpan,
+      ...(beliefs !== null ? { beliefs, beliefsSpan } : {}),
       customVars,
       span: mergeSpans(kw.span, rbrace ? rbrace.span : previous().span),
     };
@@ -3026,19 +3113,175 @@ export function parse(
           };
           return stmt;
         }
+        if (tok.lexeme === "infer") {
+          advance();
+          const observer = expectIdent("observer character or persona in 'infer'");
+          if (!observer) return null;
+          const target = expectIdent("target character in 'infer'");
+          if (!target) return null;
+          if (!expect("Dot", `Expected '.knowledge[<Fact>]' after '${target.name}' in 'infer'.`)) return null;
+          const kTok = peek();
+          if (kTok.kind !== "Ident" || kTok.lexeme !== "knowledge") {
+            error(kTok, `Expected 'knowledge' after '${target.name}.' in 'infer'.`, 'Syntax: `infer <Observer> <Target>.knowledge[<Fact>] as <State> [via "<evidence>"]`.');
+            return null;
+          }
+          advance();
+          if (!expect("LBracket", "Expected '[' before fact in 'infer'.")) return null;
+          const fact = expectIdent("fact in 'infer'");
+          if (!fact) return null;
+          if (!expect("RBracket", "Expected ']' after fact in 'infer'.")) return null;
+          if (!expect("KwAs", "Expected 'as' in 'infer' statement.", 'Syntax: `infer <Observer> <Target>.knowledge[<Fact>] as <State> [via "<evidence>"]`.')) return null;
+          const state = expectIdent("epistemic state in 'infer'");
+          if (!state) return null;
+          let via: { value: string; span: Token["span"] } | undefined;
+          let endSpan = state.span;
+          if (peek().kind === "Ident" && peek().lexeme === "via") {
+            advance();
+            const viaTok = expect("String", "Expected evidence string literal after 'via' in 'infer'.");
+            if (!viaTok) return null;
+            via = { value: viaTok.lexeme, span: viaTok.span };
+            endSpan = viaTok.span;
+          }
+          const stmt: InferStmt = {
+            kind: "InferStmt",
+            observer,
+            target,
+            fact,
+            state,
+            ...(via ? { via } : {}),
+            span: mergeSpans(tok.span, endSpan),
+          };
+          return stmt;
+        }
+        if (tok.lexeme === "deceive") {
+          advance();
+          const deceiver = expectIdent("deceiver character or persona in 'deceive'");
+          if (!deceiver) return null;
+          const target = expectIdent("target character in 'deceive'");
+          if (!target) return null;
+          if (peek().kind !== "Ident" || peek().lexeme !== "about") {
+            error(peek(), "Expected 'about' in 'deceive' statement.", 'Syntax: `deceive <Deceiver> <Target> about <Fact> as <State> [via "<channel>"]`.');
+            return null;
+          }
+          advance();
+          const fact = expectIdent("fact in 'deceive'");
+          if (!fact) return null;
+          if (!expect("KwAs", "Expected 'as' in 'deceive' statement.", 'Syntax: `deceive <Deceiver> <Target> about <Fact> as <State> [via "<channel>"]`.')) return null;
+          const state = expectIdent("epistemic state in 'deceive'");
+          if (!state) return null;
+          let via: { value: string; span: Token["span"] } | undefined;
+          let endSpan = state.span;
+          if (peek().kind === "Ident" && peek().lexeme === "via") {
+            advance();
+            const viaTok = expect("String", "Expected channel string literal after 'via' in 'deceive'.");
+            if (!viaTok) return null;
+            via = { value: viaTok.lexeme, span: viaTok.span };
+            endSpan = viaTok.span;
+          }
+          const inlineOverride = parseOptionalInlineOverride();
+          const stmt: DeceiveStmt = {
+            kind: "DeceiveStmt",
+            deceiver,
+            target,
+            fact,
+            state,
+            ...(via ? { via } : {}),
+            ...(inlineOverride ? { inlineOverride } : {}),
+            span: mergeSpans(tok.span, inlineOverride ? inlineOverride.span : endSpan),
+          };
+          return stmt;
+        }
         error(
           tok,
           `Unexpected token '${tok.lexeme || "EOF"}' in scene body.`,
-          "Valid statements: 'requires', 'set', 'move', 'transfer', 'consume', 'grant', 'join', 'leave', 'destroy', 'learn', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
+          "Valid statements: 'requires', 'set', 'move', 'transfer', 'consume', 'grant', 'join', 'leave', 'destroy', 'learn', 'infer', 'deceive', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
         );
         advance();
         return null;
       }
       default:
+        if (tok.lexeme === "infer") {
+          advance();
+          const observer = expectIdent("observer character or persona in 'infer'");
+          if (!observer) return null;
+          const target = expectIdent("target character in 'infer'");
+          if (!target) return null;
+          if (!expect("Dot", `Expected '.knowledge[<Fact>]' after '${target.name}' in 'infer'.`)) return null;
+          const kTok = peek();
+          if (kTok.kind !== "Ident" || kTok.lexeme !== "knowledge") {
+            error(kTok, `Expected 'knowledge' after '${target.name}.' in 'infer'.`, 'Syntax: `infer <Observer> <Target>.knowledge[<Fact>] as <State> [via "<evidence>"]`.');
+            return null;
+          }
+          advance();
+          if (!expect("LBracket", "Expected '[' before fact in 'infer'.")) return null;
+          const fact = expectIdent("fact in 'infer'");
+          if (!fact) return null;
+          if (!expect("RBracket", "Expected ']' after fact in 'infer'.")) return null;
+          if (!expect("KwAs", "Expected 'as' in 'infer' statement.", 'Syntax: `infer <Observer> <Target>.knowledge[<Fact>] as <State> [via "<evidence>"]`.')) return null;
+          const state = expectIdent("epistemic state in 'infer'");
+          if (!state) return null;
+          let via: { value: string; span: Token["span"] } | undefined;
+          let endSpan = state.span;
+          if (peek().kind === "Ident" && peek().lexeme === "via") {
+            advance();
+            const viaTok = expect("String", "Expected evidence string literal after 'via' in 'infer'.");
+            if (!viaTok) return null;
+            via = { value: viaTok.lexeme, span: viaTok.span };
+            endSpan = viaTok.span;
+          }
+          const stmt: InferStmt = {
+            kind: "InferStmt",
+            observer,
+            target,
+            fact,
+            state,
+            ...(via ? { via } : {}),
+            span: mergeSpans(tok.span, endSpan),
+          };
+          return stmt;
+        }
+        if (tok.lexeme === "deceive") {
+          advance();
+          const deceiver = expectIdent("deceiver character or persona in 'deceive'");
+          if (!deceiver) return null;
+          const target = expectIdent("target character in 'deceive'");
+          if (!target) return null;
+          if (peek().kind !== "Ident" || peek().lexeme !== "about") {
+            error(peek(), "Expected 'about' in 'deceive' statement.", 'Syntax: `deceive <Deceiver> <Target> about <Fact> as <State> [via "<channel>"]`.');
+            return null;
+          }
+          advance();
+          const fact = expectIdent("fact in 'deceive'");
+          if (!fact) return null;
+          if (!expect("KwAs", "Expected 'as' in 'deceive' statement.", 'Syntax: `deceive <Deceiver> <Target> about <Fact> as <State> [via "<channel>"]`.')) return null;
+          const state = expectIdent("epistemic state in 'deceive'");
+          if (!state) return null;
+          let via: { value: string; span: Token["span"] } | undefined;
+          let endSpan = state.span;
+          if (peek().kind === "Ident" && peek().lexeme === "via") {
+            advance();
+            const viaTok = expect("String", "Expected channel string literal after 'via' in 'deceive'.");
+            if (!viaTok) return null;
+            via = { value: viaTok.lexeme, span: viaTok.span };
+            endSpan = viaTok.span;
+          }
+          const inlineOverride = parseOptionalInlineOverride();
+          const stmt: DeceiveStmt = {
+            kind: "DeceiveStmt",
+            deceiver,
+            target,
+            fact,
+            state,
+            ...(via ? { via } : {}),
+            ...(inlineOverride ? { inlineOverride } : {}),
+            span: mergeSpans(tok.span, inlineOverride ? inlineOverride.span : endSpan),
+          };
+          return stmt;
+        }
         error(
           tok,
           `Unexpected token '${tok.lexeme || "EOF"}' in scene body.`,
-          "Valid statements: 'requires', 'set', 'move', 'transfer', 'consume', 'grant', 'join', 'leave', 'destroy', 'learn', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
+          "Valid statements: 'requires', 'set', 'move', 'transfer', 'consume', 'grant', 'join', 'leave', 'destroy', 'learn', 'infer', 'deceive', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
         );
         advance();
         return null;

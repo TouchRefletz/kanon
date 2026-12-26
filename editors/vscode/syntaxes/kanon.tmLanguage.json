@@ -59,7 +59,7 @@
       "patterns": [
         {
           "name": "keyword.control.kanon",
-          "match": "\\b(import|continues|location|ephemeral|relation|faction|resource|fact|event|character|persona|trait|pred|item|world|law|axiom|scene|flashback|flashforward|recount|const|var|state|requires|set|move|transfer|consume|grant|join|leave|learn|observe|attach|detach|destroy|forget|broadcast|assume|unmask|checkpoint|rewind|override|permanent|because|allow|action|dialogue|through|from|initial|at|at_time|duration|after|concurrent|travel|symmetric|default|min|members|in_faction|with|by|to|as|of|via|for|on|step|series|all|except|keeping|keep|knowledge|implies|prev|forall|exists|where|count|once|eventually|within)\\b"
+          "match": "\\b(import|continues|location|ephemeral|relation|faction|resource|fact|event|character|persona|trait|pred|item|world|law|axiom|scene|flashback|flashforward|recount|const|var|state|requires|set|move|transfer|consume|grant|join|leave|learn|infer|deceive|about|thinks|beliefs|observe|attach|detach|destroy|forget|broadcast|assume|unmask|checkpoint|rewind|override|permanent|because|allow|action|dialogue|through|from|initial|at|at_time|duration|after|concurrent|travel|symmetric|default|min|members|in_faction|with|by|to|as|of|via|for|on|step|series|all|except|keeping|keep|knowledge|implies|prev|forall|exists|where|count|once|eventually|within)\\b"
         },
         {
           "name": "constant.language.boolean.kanon",

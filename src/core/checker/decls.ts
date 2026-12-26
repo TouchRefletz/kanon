@@ -1814,6 +1814,60 @@ export function validateDeclarations(ctx: CheckerContext): void {
       traits: merged.appliedTraits,
       consts: constValues,
     });
+    const beliefs: Record<string, Record<string, EpistemicState>> = {};
+    if (decl.state?.beliefs) {
+      for (const entry of decl.state.beliefs) {
+        if (entry.target.name === id) {
+          diagnostics.push({
+            code: "SelfSourceLearnError",
+            severity: "error",
+            message: `Character '${id}' cannot declare a 2nd-order belief about themselves.`,
+            span: entry.target.span,
+          });
+          continue;
+        }
+        const tSym = symbols.get(entry.target.name);
+        if (!tSym || tSym.kind !== "Character") {
+          diagnostics.push({
+            code: tSym ? "TypeMismatchError" : "UndefinedSymbolError",
+            severity: "error",
+            message: tSym
+              ? `Belief target '${entry.target.name}' on character '${id}' must be a Character, got ${tSym.kind}.`
+              : `Undefined target character '${entry.target.name}' in beliefs of '${id}'.`,
+            span: entry.target.span,
+          });
+          continue;
+        }
+        const fSym = symbols.get(entry.fact.name);
+        if (!fSym || fSym.kind !== "Fact") {
+          diagnostics.push({
+            code: fSym ? "TypeMismatchError" : "UndefinedSymbolError",
+            severity: "error",
+            message: fSym
+              ? `Belief fact '${entry.fact.name}' on character '${id}' must be a Fact, got ${fSym.kind}.`
+              : `Undefined fact '${entry.fact.name}' in beliefs of '${id}'.`,
+            span: entry.fact.span,
+          });
+          continue;
+        }
+        if (!isEpistemicState(entry.state.name)) {
+          diagnostics.push({
+            code: "TypeMismatchError",
+            severity: "error",
+            message: `Invalid epistemic state '${entry.state.name}' in beliefs of '${id}'.`,
+            span: entry.state.span,
+            hint: `Valid values: ${EPISTEMIC_VALUES.join(", ")}.`,
+          });
+          continue;
+        }
+        let targetMap = getOwn(beliefs, entry.target.name);
+        if (!targetMap) {
+          targetMap = {};
+          setOwn(beliefs, entry.target.name, targetMap);
+        }
+        setOwn(targetMap, entry.fact.name, entry.state.name);
+      }
+    }
     setOwn(characterSchemas, id, { constTypes, varTypes });
     setOwn(initialCharacters, id, {
       alive,
@@ -1823,6 +1877,7 @@ export function validateDeclarations(ctx: CheckerContext): void {
       goal,
       ...(arc.length > 0 ? { arc } : {}),
       knowledge,
+      ...(Object.keys(beliefs).length > 0 ? { beliefs } : {}),
       custom: customValues,
     });
     // Record derived-fact knowledge spans from inherited traits not explicitly overridden

@@ -35,7 +35,7 @@ export function executeCoreStmt(
   ctx: StmtExecContext,
   stmt: Exclude<
     SceneStmt,
-    { kind: "LearnStmt" | "ObserveStmt" | "ForgetStmt" | "BroadcastStmt" }
+    { kind: "LearnStmt" | "InferStmt" | "DeceiveStmt" | "ObserveStmt" | "ForgetStmt" | "BroadcastStmt" }
   >,
 ): void {
   const {

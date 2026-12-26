@@ -190,6 +190,10 @@ function formatStructuralNote(stmt: SceneStmt): string | null {
       return `detach ${stmt.entities.map((e) => e.name).join(", ")}`;
     case "LearnStmt":
       return `learn ${stmt.character.name} ${stmt.fact.name} as ${stmt.state.name}${stmt.source ? ` from ${stmt.source.name}` : ""}${stmt.via ? ` via "${stmt.via.value}"` : ""}`;
+    case "InferStmt":
+      return `infer ${stmt.observer.name} ${stmt.target.name}.knowledge[${stmt.fact.name}] as ${stmt.state.name}${stmt.via ? ` via "${stmt.via.value}"` : ""}`;
+    case "DeceiveStmt":
+      return `deceive ${stmt.deceiver.name} ${stmt.target.name} about ${stmt.fact.name} as ${stmt.state.name}${stmt.via ? ` via "${stmt.via.value}"` : ""}`;
     case "ObserveStmt":
       return `observe ${stmt.observer.name} ${stmt.fact.name}${stmt.target ? ` of ${stmt.target.name}` : ""}${stmt.via ? ` via "${stmt.via.value}"` : ""}`;
     case "BroadcastStmt": {

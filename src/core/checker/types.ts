@@ -218,6 +218,7 @@ export interface CharacterSnapshot {
   goal: string;
   arc?: string;
   knowledge: Record<string, EpistemicState>;
+  beliefs?: Record<string, Record<string, EpistemicState>>;
   custom: Record<string, RuntimeValue>;
 }
 

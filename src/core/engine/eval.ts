@@ -57,6 +57,8 @@ export function exprUsesPrev(expr: Expr): boolean {
       return exprUsesPrev(expr.object);
     case "IndexExpr":
       return exprUsesPrev(expr.object) || exprUsesPrev(expr.index);
+    case "ThinksExpr":
+      return exprUsesPrev(expr.observer) || exprUsesPrev(expr.target) || exprUsesPrev(expr.fact);
     case "CallExpr":
       return expr.args.some(exprUsesPrev);
     case "QuantifierExpr":
@@ -87,6 +89,8 @@ export function exprUsesFuture(expr: Expr): boolean {
       return exprUsesFuture(expr.object);
     case "IndexExpr":
       return exprUsesFuture(expr.object) || exprUsesFuture(expr.index);
+    case "ThinksExpr":
+      return exprUsesFuture(expr.observer) || exprUsesFuture(expr.target) || exprUsesFuture(expr.fact);
     case "CallExpr":
       return expr.args.some(exprUsesFuture);
     case "QuantifierExpr":
@@ -121,6 +125,12 @@ export function formatExprPath(expr: Expr): string | null {
       const idx = formatExprPath(expr.index);
       return obj && idx ? `${obj}[${idx}]` : null;
     }
+    case "ThinksExpr": {
+      const obs = formatExprPath(expr.observer);
+      const tgt = formatExprPath(expr.target);
+      const fct = formatExprPath(expr.fact);
+      return obs && tgt && fct ? `${obs}.thinks(${tgt}.knowledge[${fct}])` : null;
+    }
     default:
       return null;
   }
@@ -154,6 +164,9 @@ export function collectRuleStateValues(
         recordPath(node);
         return;
       case "IndexExpr":
+        recordPath(node);
+        return;
+      case "ThinksExpr":
         recordPath(node);
         return;
       case "MemberExpr":
@@ -277,6 +290,9 @@ export function formatCanonicalExprKey(expr: Expr): string {
       break;
     case "IndexExpr":
       result = `(${formatCanonicalExprKey(expr.object)}[${formatCanonicalExprKey(expr.index)}])`;
+      break;
+    case "ThinksExpr":
+      result = `(${formatCanonicalExprKey(expr.observer)}.thinks(${formatCanonicalExprKey(expr.target)}.knowledge[${formatCanonicalExprKey(expr.fact)}]))`;
       break;
     case "CallExpr":
       result = `${expr.callee.name}(${expr.args.map(formatCanonicalExprKey).join(",")})`;
@@ -578,6 +594,16 @@ export function evaluateExpr(
       if (isKnowledgeMap(obj) && typeof idx === "string") {
         // Unlisted facts always default to "Unaware"
         return getOwn(obj, idx) ?? "Unaware";
+      }
+      return "Unaware";
+    }
+    case "ThinksExpr": {
+      const obs = evaluateExpr(expr.observer, program, prevSnap, currSnap, env, undefined, traceCtx);
+      const tgt = evaluateExpr(expr.target, program, prevSnap, currSnap, env, undefined, traceCtx);
+      const fct = evaluateExpr(expr.fact, program, prevSnap, currSnap, env, undefined, traceCtx);
+      if (typeof obs === "string" && typeof tgt === "string" && typeof fct === "string") {
+        const obsCh = getOwn(currSnap.characters, obs);
+        return getOwn(getOwn(obsCh?.beliefs, tgt), fct) ?? "Unaware";
       }
       return "Unaware";
     }
@@ -917,6 +943,8 @@ export function formatExprText(expr: Expr): string {
       return `${formatExprText(expr.object)}${expr.optional ? "?." : "."}${expr.property.name}`;
     case "IndexExpr":
       return `${formatExprText(expr.object)}[${formatExprText(expr.index)}]`;
+    case "ThinksExpr":
+      return `${formatExprText(expr.observer)}.thinks(${formatExprText(expr.target)}.knowledge[${formatExprText(expr.fact)}])`;
     case "CallExpr":
       return `${expr.callee.name}(${expr.args.map(formatExprText).join(", ")})`;
     case "UnaryExpr":
@@ -1019,6 +1047,15 @@ export function collectBlamePaths(
       }
       return;
     }
+    case "ThinksExpr": {
+      const obsId = resolveObj(expr.observer);
+      const tgtId = resolveObj(expr.target);
+      const factId = resolveObj(expr.fact);
+      if (obsId && tgtId && factId) {
+        out.add(`characters.${obsId}.beliefs.${tgtId}[${factId}]`);
+      }
+      return;
+    }
     case "CallExpr": {
       for (const arg of expr.args) {
         collectBlamePaths(arg, program, prevSnap, currSnap, env, out);
@@ -1082,6 +1119,7 @@ export function formatConcreteDetails(
     switch (node.kind) {
       case "PrevExpr":
       case "IndexExpr":
+      case "ThinksExpr":
       case "MemberExpr":
         record(node);
         return;
@@ -1246,6 +1284,11 @@ export function exprUsesPrevPersona(expr: Expr, charId: string): boolean {
         walk(node.object);
         walk(node.index);
         return;
+      case "ThinksExpr":
+        walk(node.observer);
+        walk(node.target);
+        walk(node.fact);
+        return;
       case "UnaryExpr":
         walk(node.operand);
         return;
@@ -1289,6 +1332,12 @@ export const findFirstFutureExpr = (
         return findFirstFutureExpr(expr.object);
       case "IndexExpr":
         return findFirstFutureExpr(expr.object) ?? findFirstFutureExpr(expr.index);
+      case "ThinksExpr":
+        return (
+          findFirstFutureExpr(expr.observer) ??
+          findFirstFutureExpr(expr.target) ??
+          findFirstFutureExpr(expr.fact)
+        );
       case "CallExpr":
         for (const a of expr.args) {
           const hit = findFirstFutureExpr(a);
@@ -1336,6 +1385,11 @@ export const collectFutureExprs = (
       case "IndexExpr":
         collectFutureExprs(expr.object, out);
         collectFutureExprs(expr.index, out);
+        return;
+      case "ThinksExpr":
+        collectFutureExprs(expr.observer, out);
+        collectFutureExprs(expr.target, out);
+        collectFutureExprs(expr.fact, out);
         return;
       case "CallExpr":
         for (const a of expr.args) collectFutureExprs(a, out);

@@ -130,6 +130,84 @@ describe("Clock, Dijkstra travel, and concurrency (v0.8.5)", () => {
     assert.ok(ubiq.diagnostics.some((d) => d.code === "UbiquityError"));
   });
 
+  it("accumulates 3 simultaneous branches onto S_base and checks ubiquity across all siblings", () => {
+    const threeWay = compile(`
+      world {
+        var flag_a: Bool = false
+        var flag_b: Bool = false
+        var flag_c: Bool = false
+      }
+      scene "A" at_time "10:00" duration 20m {
+        set world.flag_a = true
+      }
+      scene "B" concurrent with "A" {
+        set world.flag_b = true
+      }
+      scene "C" concurrent with "A" {
+        set world.flag_c = true
+      }
+    `);
+    assert.deepEqual(threeWay.diagnostics.filter((d) => d.severity === "error"), []);
+    const mergedSnap = threeWay.snapshots[threeWay.snapshots.length - 1]!;
+    assert.equal(mergedSnap.world.flag_a, true);
+    assert.equal(mergedSnap.world.flag_b, true);
+    assert.equal(mergedSnap.world.flag_c, true);
+
+    // Without at_time, C must still be checked for ubiquity against sibling B (not only anchor A)
+    const siblingUbiq = compile(`
+      location Deck
+      location Lab
+      location Vault
+      character Pilot { state { alive = true, location = Deck } }
+      character Medic { state { alive = true, location = Deck } }
+      scene "A" {
+        action Pilot: "Checks console."
+      }
+      scene "B" concurrent with "A" {
+        move Medic to Lab
+      }
+      scene "C" concurrent with "A" {
+        move Medic to Vault
+      }
+    `);
+    assert.ok(
+      siblingUbiq.diagnostics.some(
+        (d) => d.code === "UbiquityError" && d.message.includes('"B"') && d.message.includes('"C"'),
+      ),
+      "Expected UbiquityError between sibling concurrent scenes B and C",
+    );
+  });
+
+  it("flags ConcurrentMutationConflictError when concurrent scenes spend the same character resource, and merges disjoint characters", () => {
+    const sameChar = compile(`
+      character Nora { state { alive = true } }
+      resource Battery { default = 0, min = 0, initial = { Nora: 10 } }
+      scene "A" at_time "11:00" duration 10m {
+        consume 3 Battery from Nora
+      }
+      scene "B" concurrent with "A" {
+        consume 4 Battery from Nora
+      }
+    `);
+    assert.ok(sameChar.diagnostics.some((d) => d.code === "ConcurrentMutationConflictError"));
+
+    const disjointChars = compile(`
+      character Nora { state { alive = true } }
+      character Eli { state { alive = true } }
+      resource Battery { default = 0, min = 0, initial = { Nora: 10, Eli: 10 } }
+      scene "A" at_time "11:00" duration 10m {
+        consume 3 Battery from Nora
+      }
+      scene "B" concurrent with "A" {
+        consume 4 Battery from Eli
+      }
+    `);
+    assert.deepEqual(disjointChars.diagnostics.filter((d) => d.severity === "error"), []);
+    const mergedSnap = disjointChars.snapshots[disjointChars.snapshots.length - 1]!;
+    assert.equal(mergedSnap.resources?.Battery?.Nora, 7);
+    assert.equal(mergedSnap.resources?.Battery?.Eli, 6);
+  });
+
   it("supports duration-based within(30m, ...) temporal laws", () => {
     const makeScript = (gap: string) => `
       world { var signal: Bool = false, var ack: Bool = false }

@@ -1737,6 +1737,164 @@ export function validateScenes(
           }
           break;
         }
+        case "InferStmt": {
+          const obsSym = symbols.get(stmt.observer.name);
+          let obsCharId: string | null = null;
+          if (!obsSym) {
+            diagnostics.push({
+              code: "UndefinedSymbolError",
+              severity: "error",
+              message: `Undefined observer '${stmt.observer.name}' in 'infer'.`,
+              span: stmt.observer.span,
+            });
+          } else if (obsSym.kind === "Character") {
+            obsCharId = obsSym.name;
+          } else if (obsSym.kind === "Persona") {
+            obsCharId = getOwn(personas, obsSym.name)?.character ?? null;
+          } else {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `'infer' observer must be a Character or Persona, got ${obsSym.kind} '${obsSym.name}'.`,
+              span: stmt.observer.span,
+            });
+          }
+          const tgtSym = symbols.get(stmt.target.name);
+          if (!tgtSym || tgtSym.kind !== "Character") {
+            diagnostics.push({
+              code: tgtSym ? "TypeMismatchError" : "UndefinedSymbolError",
+              severity: "error",
+              message: tgtSym
+                ? `'infer' target must be a Character, got ${tgtSym.kind} '${stmt.target.name}'.`
+                : `Undefined target character '${stmt.target.name}' in 'infer'.`,
+              span: stmt.target.span,
+            });
+          } else if (obsCharId !== null && obsCharId === tgtSym.name) {
+            diagnostics.push({
+              code: "SelfSourceLearnError",
+              severity: "error",
+              message: `Character '${obsCharId}' cannot infer their own knowledge in 'infer'.`,
+              span: stmt.target.span,
+            });
+          }
+          const fSym = symbols.get(stmt.fact.name);
+          if (!fSym || fSym.kind !== "Fact") {
+            diagnostics.push({
+              code: fSym ? "TypeMismatchError" : "UndefinedSymbolError",
+              severity: "error",
+              message: fSym
+                ? `'infer' fact must be a Fact, got ${fSym.kind} '${stmt.fact.name}'.`
+                : `Undefined fact '${stmt.fact.name}' in 'infer'.`,
+              span: stmt.fact.span,
+            });
+          }
+          if (!isEpistemicState(stmt.state.name)) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Invalid epistemic state '${stmt.state.name}' in 'infer'.`,
+              span: stmt.state.span,
+              hint: `Valid values: ${EPISTEMIC_VALUES.join(", ")}.`,
+            });
+          }
+          if (stmt.via && stmt.via.value.trim().length === 0) {
+            diagnostics.push({
+              code: "EmptyChannelError",
+              severity: "error",
+              message: "Evidence string after 'via' in 'infer' cannot be empty.",
+              span: stmt.via.span,
+            });
+          }
+          break;
+        }
+        case "DeceiveStmt": {
+          const decSym = symbols.get(stmt.deceiver.name);
+          let decCharId: string | null = null;
+          if (!decSym) {
+            diagnostics.push({
+              code: "UndefinedSymbolError",
+              severity: "error",
+              message: `Undefined deceiver '${stmt.deceiver.name}' in 'deceive'.`,
+              span: stmt.deceiver.span,
+            });
+          } else if (decSym.kind === "Character") {
+            decCharId = decSym.name;
+          } else if (decSym.kind === "Persona") {
+            decCharId = getOwn(personas, decSym.name)?.character ?? null;
+          } else {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `'deceive' deceiver must be a Character or Persona, got ${decSym.kind} '${decSym.name}'.`,
+              span: stmt.deceiver.span,
+            });
+          }
+          const tgtSym = symbols.get(stmt.target.name);
+          if (!tgtSym || tgtSym.kind !== "Character") {
+            diagnostics.push({
+              code: tgtSym ? "TypeMismatchError" : "UndefinedSymbolError",
+              severity: "error",
+              message: tgtSym
+                ? `'deceive' target must be a Character, got ${tgtSym.kind} '${stmt.target.name}'.`
+                : `Undefined target character '${stmt.target.name}' in 'deceive'.`,
+              span: stmt.target.span,
+            });
+          } else if (decCharId !== null && decCharId === tgtSym.name) {
+            diagnostics.push({
+              code: "SelfSourceLearnError",
+              severity: "error",
+              message: `Character '${decCharId}' cannot deceive themselves.`,
+              span: stmt.target.span,
+            });
+          }
+          const fSym = symbols.get(stmt.fact.name);
+          if (!fSym || fSym.kind !== "Fact") {
+            diagnostics.push({
+              code: fSym ? "TypeMismatchError" : "UndefinedSymbolError",
+              severity: "error",
+              message: fSym
+                ? `'deceive' fact must be a Fact, got ${fSym.kind} '${stmt.fact.name}'.`
+                : `Undefined fact '${stmt.fact.name}' in 'deceive'.`,
+              span: stmt.fact.span,
+            });
+          }
+          if (!isEpistemicState(stmt.state.name)) {
+            diagnostics.push({
+              code: "TypeMismatchError",
+              severity: "error",
+              message: `Invalid epistemic state '${stmt.state.name}' in 'deceive'.`,
+              span: stmt.state.span,
+              hint: `Valid values: ${EPISTEMIC_VALUES.join(", ")}.`,
+            });
+          } else if (fSym && fSym.kind === "Fact") {
+            const factInfo = getOwn(facts, fSym.name);
+            if (factInfo && factInfo.staticTruth !== null) {
+              checkEpistemicAgainstTruth(
+                factInfo,
+                stmt.state.name,
+                stmt.state.span,
+                `Target '${stmt.target.name}' of 'deceive'`,
+              );
+            }
+          }
+          if (stmt.via && stmt.via.value.trim().length === 0) {
+            diagnostics.push({
+              code: "EmptyChannelError",
+              severity: "error",
+              message: "Channel string after 'via' in 'deceive' cannot be empty.",
+              span: stmt.via.span,
+            });
+          }
+          if (stmt.inlineOverride && stmt.inlineOverride.reason.trim().length === 0) {
+            diagnostics.push({
+              code: "EmptyOverrideReasonError",
+              severity: "error",
+              message: "Inline override reason cannot be empty.",
+              span: stmt.inlineOverride.reasonSpan,
+            });
+          }
+          break;
+        }
         case "DialogueStmt": {
           const charSym = symbols.get(stmt.character.name);
           let resolvedSpeakerCharId: string | null = null;

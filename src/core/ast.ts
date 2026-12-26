@@ -32,10 +32,19 @@ export interface CharacterStateFieldNode {
   span: Span;
 }
 
+export interface BeliefEntryNode {
+  target: IdentNode;
+  fact: IdentNode;
+  state: IdentNode;
+  span: Span;
+}
+
 export interface CharacterStateBlockNode {
   builtIns: CharacterStateFieldNode[];
   knowledge: KnowledgeEntryNode[] | null;
   knowledgeSpan: Span | null;
+  beliefs?: BeliefEntryNode[] | null;
+  beliefsSpan?: Span | null;
   customVars: FieldDeclNode[];
   span: Span;
 }
@@ -455,6 +464,27 @@ export interface GrantResourceStmt {
   span: Span;
 }
 
+export interface InferStmt {
+  kind: "InferStmt";
+  observer: IdentNode;
+  target: IdentNode;
+  fact: IdentNode;
+  state: IdentNode;
+  via?: { value: string; span: Span };
+  span: Span;
+}
+
+export interface DeceiveStmt {
+  kind: "DeceiveStmt";
+  deceiver: IdentNode;
+  target: IdentNode;
+  fact: IdentNode;
+  state: IdentNode;
+  via?: { value: string; span: Span };
+  inlineOverride?: InlineOverrideNode;
+  span: Span;
+}
+
 export type SceneStmt =
   | RequiresStmt
   | SetStmt
@@ -468,6 +498,8 @@ export type SceneStmt =
   | JoinFactionStmt
   | LeaveFactionStmt
   | LearnStmt
+  | InferStmt
+  | DeceiveStmt
   | ObserveStmt
   | AttachStmt
   | DetachStmt
@@ -580,6 +612,7 @@ export type Expr =
   | { kind: "PrevExpr"; target: Expr; span: Span }
   | { kind: "MemberExpr"; object: Expr; property: IdentNode; optional: boolean; span: Span }
   | { kind: "IndexExpr"; object: Expr; index: Expr; span: Span }
+  | { kind: "ThinksExpr"; observer: Expr; target: Expr; fact: Expr; span: Span }
   | { kind: "CallExpr"; callee: IdentNode; args: Expr[]; span: Span }
   | {
       kind: "QuantifierExpr";

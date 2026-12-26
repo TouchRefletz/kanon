@@ -105,6 +105,9 @@ const SCENE_KEYWORDS: readonly { label: string; detail: string }[] = [
   { label: "concurrent", detail: 'concurrent with "SceneName"' },
   { label: "ImpossibleTravel", detail: "Built-in law enforcing Dijkstra travel times" },
   { label: "learn", detail: "learn <Char> <Fact> as <State> [from <Source>]" },
+  { label: "infer", detail: 'infer <Obs> <Target>.knowledge[<Fact>] as <State> [via "..."]' },
+  { label: "deceive", detail: 'deceive <Dec> <Target> about <Fact> as <State> [via "..."]' },
+  { label: "thinks", detail: "<Obs>.thinks(<Target>.knowledge[<Fact>]): Epistemic" },
   { label: "observe", detail: "observe <Char> <Fact> [as <State>] [of <Target>] [via \"...\"]" },
   { label: "attach", detail: "attach <Entity | [...]> to <Host>" },
   { label: "detach", detail: "detach <Entity | [...]>" },
@@ -458,6 +461,15 @@ export function getLspHover(
           .filter(([, v]) => v !== "Unaware")
           .map(([k, v]) => `\`${k}: ${v}\``);
         if (known.length > 0) lines.push(`- knowledge: ${known.join(", ")}`);
+        if (st.beliefs) {
+          const beliefItems: string[] = [];
+          for (const [tId, fMap] of Object.entries(st.beliefs)) {
+            for (const [fk, fv] of Object.entries(fMap)) {
+              if (fv !== "Unaware") beliefItems.push(`\`${tId}.${fk}: ${fv}\``);
+            }
+          }
+          if (beliefItems.length > 0) lines.push(`- beliefs: ${beliefItems.join(", ")}`);
+        }
         const customEntries = Object.entries(st.custom);
         if (customEntries.length > 0) {
           lines.push(`- vars: ${customEntries.map(([k, v]) => `\`${k}=${formatVal(v)}\``).join(", ")}`);

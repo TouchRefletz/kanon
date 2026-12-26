@@ -129,6 +129,12 @@ export function createExprChecker(ctx: CheckerContext): ExprChecker {
         const idx = extractPathKey(expr.index);
         return obj && idx ? `${obj}[${idx}]` : null;
       }
+      case "ThinksExpr": {
+        const obs = extractPathKey(expr.observer);
+        const tgt = extractPathKey(expr.target);
+        const fct = extractPathKey(expr.fact);
+        return obs && tgt && fct ? `${obs}.thinks(${tgt}.knowledge[${fct}])` : null;
+      }
       default:
         return null;
     }
@@ -845,6 +851,36 @@ export function createExprChecker(ctx: CheckerContext): ExprChecker {
             span: expr.index.span,
           });
           return null;
+        }
+        return record(TYPE_EPISTEMIC);
+      }
+      case "ThinksExpr": {
+        const obsType = inferExprType(expr.observer, prevContext, scope, nonNullPaths, temporalContext, depth + 1);
+        const tgtType = inferExprType(expr.target, prevContext, scope, nonNullPaths, temporalContext, depth + 1);
+        const factType = inferExprType(expr.fact, prevContext, scope, nonNullPaths, temporalContext, depth + 1);
+        if (obsType && !isAssignable(TYPE_CHARACTER, obsType)) {
+          diagnostics.push({
+            code: "TypeMismatchError",
+            severity: "error",
+            message: `'.thinks(...)' observer must be a Character, got '${typeToString(obsType)}'.`,
+            span: expr.observer.span,
+          });
+        }
+        if (tgtType && !isAssignable(TYPE_CHARACTER, tgtType)) {
+          diagnostics.push({
+            code: "TypeMismatchError",
+            severity: "error",
+            message: `'.thinks(...)' target must be a Character, got '${typeToString(tgtType)}'.`,
+            span: expr.target.span,
+          });
+        }
+        if (factType && !isAssignable(TYPE_FACT, factType)) {
+          diagnostics.push({
+            code: "TypeMismatchError",
+            severity: "error",
+            message: `'.thinks(...)' fact index must be a Fact, got '${typeToString(factType)}'.`,
+            span: expr.fact.span,
+          });
         }
         return record(TYPE_EPISTEMIC);
       }

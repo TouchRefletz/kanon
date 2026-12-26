@@ -291,6 +291,29 @@ export function computeSnapshotDiff(before: Snapshot, after: Snapshot): StateCha
         });
       }
     }
+
+    if (bChar.beliefs || aChar.beliefs) {
+      const targetIds = new Set([
+        ...Object.keys(bChar.beliefs ?? {}),
+        ...Object.keys(aChar.beliefs ?? {}),
+      ]);
+      for (const tId of targetIds) {
+        const bMap = getOwn(bChar.beliefs, tId) ?? {};
+        const aMap = getOwn(aChar.beliefs, tId) ?? {};
+        const fIds = new Set([...Object.keys(bMap), ...Object.keys(aMap)]);
+        for (const fId of fIds) {
+          const bVal: EpistemicState = getOwn(bMap, fId) ?? "Unaware";
+          const aVal: EpistemicState = getOwn(aMap, fId) ?? "Unaware";
+          if (bVal !== aVal) {
+            changes.push({
+              path: `characters.${id}.beliefs.${tId}[${fId}]`,
+              before: bVal,
+              after: aVal,
+            });
+          }
+        }
+      }
+    }
   }
 
   // Items
@@ -1097,6 +1120,11 @@ export function collectExprRefs(
     case "IndexExpr":
       collectExprRefs(expr.object, outIdents, outWorldVars, predicates, visitedPreds);
       collectExprRefs(expr.index, outIdents, outWorldVars, predicates, visitedPreds);
+      return;
+    case "ThinksExpr":
+      collectExprRefs(expr.observer, outIdents, outWorldVars, predicates, visitedPreds);
+      collectExprRefs(expr.target, outIdents, outWorldVars, predicates, visitedPreds);
+      collectExprRefs(expr.fact, outIdents, outWorldVars, predicates, visitedPreds);
       return;
     case "CallExpr":
       for (const a of expr.args) collectExprRefs(a, outIdents, outWorldVars, predicates, visitedPreds);

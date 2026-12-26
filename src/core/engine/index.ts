@@ -51,7 +51,9 @@ import {
 } from "./clock.js";
 import {
   executeBroadcastStmt,
+  executeDeceiveStmt,
   executeForgetStmt,
+  executeInferStmt,
   executeLearnStmt,
   executeObserveStmt,
 } from "./epistemic.js";
@@ -221,6 +223,20 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         if (hasOwn(program.facts, fId)) {
           setOwn(target.knowledge, fId, fState);
         }
+      }
+      if (cpChar.beliefs) {
+        const beliefs: Record<string, Record<string, EpistemicState>> = {};
+        for (const [tId, fMap] of Object.entries(cpChar.beliefs)) {
+          if (!hasOwn(targetSnap.characters, tId)) continue;
+          const outMap: Record<string, EpistemicState> = {};
+          for (const [fId, fState] of Object.entries(fMap)) {
+            if (!hasOwn(program.facts, fId)) continue;
+            setOwn(outMap, fId, fState);
+          }
+          if (Object.keys(outMap).length > 0) setOwn(beliefs, tId, outMap);
+        }
+        if (Object.keys(beliefs).length > 0) target.beliefs = beliefs;
+        else delete target.beliefs;
       }
       for (const [ck, cv] of Object.entries(cpChar.custom)) {
         const varType = getOwn(schema?.varTypes, ck);
@@ -669,6 +685,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
   let prevSnap = initSnap;
   const preSceneSnapshots = new Map<string, Snapshot>();
   const postSceneSnapshots = new Map<string, Snapshot>();
+  const concurrentGroups = new Map<string, string[]>();
   const sceneIntervals = new Map<string, SceneTimeInterval>();
   const lastTimedLocation = new Map<string, { loc: string; endMin: number; sceneName: string }>();
   let prevTimedInterval: SceneTimeInterval | null = null;
@@ -1610,6 +1627,12 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           case "LearnStmt":
             executeLearnStmt(stmtCtx, stmt);
             break;
+          case "InferStmt":
+            executeInferStmt(stmtCtx, stmt);
+            break;
+          case "DeceiveStmt":
+            executeDeceiveStmt(stmtCtx, stmt);
+            break;
           case "ObserveStmt":
             executeObserveStmt(stmtCtx, stmt);
             break;
@@ -2283,20 +2306,24 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
 
       let finalSnap = currSnap;
       if (concurrentTarget !== null && concurrentBaseSnap !== null) {
+        const groupMembers = concurrentGroups.get(concurrentTarget) ?? [concurrentTarget];
         if (!sceneInterval) {
-          const otherSnap = postSceneSnapshots.get(concurrentTarget);
-          if (otherSnap) {
-            checkConcurrentUbiquity(
-              otherSnap,
-              branchSnap,
-              concurrentTarget,
-              scene.name,
-              scene.span,
-              program,
-              diagnostics,
-            );
+          for (const memberName of groupMembers) {
+            const otherSnap = postSceneSnapshots.get(memberName);
+            if (otherSnap) {
+              checkConcurrentUbiquity(
+                otherSnap,
+                branchSnap,
+                memberName,
+                scene.name,
+                scene.span,
+                program,
+                diagnostics,
+              );
+            }
           }
         }
+        concurrentGroups.set(concurrentTarget, [...groupMembers, scene.name]);
         finalSnap = mergeConcurrentSnapshots(
           concurrentBaseSnap,
           prevSnap,

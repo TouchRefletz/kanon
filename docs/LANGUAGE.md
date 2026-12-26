@@ -247,6 +247,16 @@ Every character has a `knowledge` map defaulting to `Unaware` for any fact not e
 
 Map equality uses `Unaware` normalization: an absent key equals an explicit `Unaware` entry.
 
+### 2nd-Order Theory of Mind (v0.9.0+)
+
+Model what one character **thinks another character knows or believes** (bluffs, misunderstandings, double-crosses):
+
+- Declare initial 2nd-order beliefs inside `character <Id> { state { beliefs = { Target: { Fact: State } } } }`.
+- Query in expressions and laws (including `prev.*` and quantifiers): `Alice.thinks(Bob.knowledge[Secret])` (defaults to `Unaware`).
+- Update beliefs inside scenes:
+  - `infer <Observer> <Target>.knowledge[<Fact>] as <State> [via "<evidence>"]` — updates only the observer's mental model (can be mistaken).
+  - `deceive <Deceiver> <Target> about <Fact> as <State> [via "<channel>"] [override because "..."]` — updates both `Target.knowledge[Fact]` and `Deceiver`'s 2nd-order belief (enforces `EpistemicError` and `NoTelepathicKnowledge` when remote without `via`).
+
 ---
 
 ## 5. Scene Commands Cheat-Sheet

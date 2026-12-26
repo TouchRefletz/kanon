@@ -6,6 +6,13 @@ import type { EpistemicState } from "../types.js";
 export function cloneSnapshot(snap: Snapshot, nextSceneName: string): Snapshot {
   const characters: Snapshot["characters"] = {};
   for (const [id, ch] of Object.entries(snap.characters)) {
+    let beliefs: Record<string, Record<string, EpistemicState>> | undefined;
+    if (ch.beliefs) {
+      beliefs = {};
+      for (const [tId, fMap] of Object.entries(ch.beliefs)) {
+        setOwn(beliefs, tId, cloneRecord(fMap));
+      }
+    }
     setOwn(characters, id, {
       alive: ch.alive,
       location: ch.location,
@@ -14,6 +21,7 @@ export function cloneSnapshot(snap: Snapshot, nextSceneName: string): Snapshot {
       goal: ch.goal,
       ...(ch.arc !== undefined && ch.arc.length > 0 ? { arc: ch.arc } : {}),
       knowledge: cloneRecord(ch.knowledge),
+      ...(beliefs ? { beliefs } : {}),
       custom: cloneRecord(ch.custom),
     });
   }

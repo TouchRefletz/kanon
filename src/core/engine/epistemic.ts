@@ -1,7 +1,9 @@
 import type { RuleStateValue } from "../auditPayload.js";
 import type {
   BroadcastStmt,
+  DeceiveStmt,
   ForgetStmt,
+  InferStmt,
   LearnStmt,
   ObserveStmt,
 } from "../ast.js";
@@ -612,4 +614,235 @@ export function executeBroadcastStmt(ctx: StmtExecContext, stmt: BroadcastStmt):
           break;
         }
   }
+}
+
+export function executeInferStmt(ctx: StmtExecContext, stmt: InferStmt): void {
+  const {
+    program,
+    diagnostics,
+    scene,
+    sceneIdx,
+    currSnap,
+    activeCharacterIds,
+    sceneTouchedFacts,
+    sceneStepLog,
+    recordBlame,
+    syncSceneFacts,
+    needsStepSnapshot,
+    checkStepLaws,
+  } = ctx;
+
+  const obsSym = program.symbols.get(stmt.observer.name);
+  let obsCharId = stmt.observer.name;
+  let obsPersonaId: string | null = null;
+  if (obsSym?.kind === "Persona") {
+    const pMeta = getOwn(program.personas, obsSym.name);
+    if (!pMeta) return;
+    obsCharId = pMeta.character;
+    obsPersonaId = pMeta.id;
+  }
+  const obsCh = getOwn(currSnap.characters, obsCharId);
+  if (!obsCh) return;
+  activeCharacterIds.add(obsCharId);
+  if (!obsCh.alive) {
+    diagnostics.push({
+      code: "DeadLearnerError",
+      severity: "error",
+      message: `Dead character '${obsCharId}' cannot infer beliefs in scene "${scene.name}".`,
+      span: stmt.span,
+    });
+    return;
+  }
+  if (obsPersonaId !== null && obsCh.persona !== obsPersonaId) {
+    diagnostics.push({
+      code: "InactivePersonaError",
+      severity: "error",
+      message: `Persona '${obsPersonaId}' is not currently active for '${obsCharId}' in scene "${scene.name}".`,
+      span: stmt.observer.span,
+    });
+    return;
+  }
+  if (obsCharId === stmt.target.name) {
+    diagnostics.push({
+      code: "SelfSourceLearnError",
+      severity: "error",
+      message: `Character '${obsCharId}' cannot infer their own knowledge in scene "${scene.name}".`,
+      span: stmt.target.span,
+    });
+    return;
+  }
+
+  const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : currSnap;
+  if (!obsCh.beliefs) obsCh.beliefs = {};
+  let targetBeliefs = getOwn(obsCh.beliefs, stmt.target.name);
+  if (!targetBeliefs) {
+    targetBeliefs = {};
+    setOwn(obsCh.beliefs, stmt.target.name, targetBeliefs);
+  }
+  const newState = stmt.state.name as EpistemicState;
+  setOwn(targetBeliefs, stmt.fact.name, newState);
+  sceneTouchedFacts.add(stmt.fact.name);
+  recordBlame(`characters.${obsCharId}.beliefs.${stmt.target.name}[${stmt.fact.name}]`, stmt.span, sceneIdx);
+  const viaSuffix = stmt.via ? ` via "${stmt.via.value}"` : "";
+  sceneStepLog.push(
+    `[infer] ${obsPersonaId ?? obsCharId} believes ${stmt.target.name}.knowledge[${stmt.fact.name}] == ${newState}${viaSuffix}`,
+  );
+  syncSceneFacts(stmt.span, true);
+  if (needsStepSnapshot()) checkStepLaws(stmt.span, beforeStep);
+}
+
+export function executeDeceiveStmt(ctx: StmtExecContext, stmt: DeceiveStmt): void {
+  const {
+    program,
+    diagnostics,
+    scene,
+    sceneIdx,
+    currSnap,
+    permanentlyOverridden,
+    sceneOverrides,
+    activeCharacterIds,
+    sceneTouchedFacts,
+    sceneStepLog,
+    recordBlame,
+    syncSceneFacts,
+    makeInlineOverrideEntry,
+    recordOverrideUse,
+    needsStepSnapshot,
+    checkStepLaws,
+  } = ctx;
+
+  const decSym = program.symbols.get(stmt.deceiver.name);
+  let decCharId = stmt.deceiver.name;
+  let decPersonaId: string | null = null;
+  if (decSym?.kind === "Persona") {
+    const pMeta = getOwn(program.personas, decSym.name);
+    if (!pMeta) return;
+    decCharId = pMeta.character;
+    decPersonaId = pMeta.id;
+  }
+  const decCh = getOwn(currSnap.characters, decCharId);
+  const tgtCh = getOwn(currSnap.characters, stmt.target.name);
+  if (!decCh || !tgtCh) return;
+  activeCharacterIds.add(decCharId);
+  activeCharacterIds.add(stmt.target.name);
+
+  if (!decCh.alive) {
+    diagnostics.push({
+      code: "DeadActorError",
+      severity: "error",
+      message: `Dead character '${decCharId}' cannot deceive '${stmt.target.name}' in scene "${scene.name}".`,
+      span: stmt.span,
+    });
+    return;
+  }
+  if (decPersonaId !== null && decCh.persona !== decPersonaId) {
+    diagnostics.push({
+      code: "InactivePersonaError",
+      severity: "error",
+      message: `Persona '${decPersonaId}' is not currently active for '${decCharId}' in scene "${scene.name}".`,
+      span: stmt.deceiver.span,
+    });
+    return;
+  }
+  if (!tgtCh.alive) {
+    diagnostics.push({
+      code: "DeadLearnerError",
+      severity: "error",
+      message: `Dead character '${stmt.target.name}' cannot be deceived in scene "${scene.name}".`,
+      span: stmt.span,
+    });
+    return;
+  }
+  if (decCharId === stmt.target.name) {
+    diagnostics.push({
+      code: "SelfSourceLearnError",
+      severity: "error",
+      message: `Character '${decCharId}' cannot deceive themselves in scene "${scene.name}".`,
+      span: stmt.target.span,
+    });
+    return;
+  }
+
+  const factId = stmt.fact.name;
+  const newState = stmt.state.name as EpistemicState;
+  const factInfo = getOwn(program.facts, factId);
+  const liveTruth = getOwn(currSnap.factTruths, factId) ?? factInfo?.staticTruth;
+  if (factInfo && liveTruth !== undefined) {
+    if (newState === "Knows" && liveTruth === false) {
+      diagnostics.push({
+        code: "EpistemicError",
+        severity: "error",
+        message: `Target '${stmt.target.name}' cannot receive 'Knows' on currently false fact '${factId}' in 'deceive' (scene "${scene.name}").`,
+        span: stmt.span,
+      });
+      return;
+    }
+    if (newState === "KnowsFalse" && liveTruth === true) {
+      diagnostics.push({
+        code: "EpistemicError",
+        severity: "error",
+        message: `Target '${stmt.target.name}' cannot receive 'KnowsFalse' on currently true fact '${factId}' in 'deceive' (scene "${scene.name}").`,
+        span: stmt.span,
+      });
+      return;
+    }
+  }
+
+  // Enforce spatial proximity when no communication channel `via` is provided
+  if (!stmt.via && !isSameOrAdjacentLocation(decCh.location, tgtCh.location, program)) {
+    const violation = `'${decCharId}' (${decCh.location ?? "null"}) and '${stmt.target.name}' (${tgtCh.location ?? "null"}) are neither in the same nor adjacent locations and no 'via' channel was specified`;
+    if (!permanentlyOverridden.has("NoTelepathicKnowledge")) {
+      if (stmt.inlineOverride) {
+        const inlineEntry = makeInlineOverrideEntry("NoTelepathicKnowledge", stmt.inlineOverride);
+        recordOverrideUse(
+          inlineEntry,
+          BUILTIN_LAWS.NoTelepathicKnowledge,
+          currSnap,
+          currSnap,
+          [],
+          stmt.span.start.offset,
+        );
+      } else {
+        const ov = sceneOverrides.get("NoTelepathicKnowledge");
+        if (ov && !ov.redundant) {
+          recordOverrideUse(
+            ov,
+            BUILTIN_LAWS.NoTelepathicKnowledge,
+            currSnap,
+            currSnap,
+            [],
+            stmt.span.start.offset,
+          );
+        } else {
+          diagnostics.push({
+            code: "LawViolationError",
+            severity: "error",
+            message: `Scene "${scene.name}" violates built-in law 'NoTelepathicKnowledge' in 'deceive': ${violation}.`,
+            span: stmt.span,
+            hint: `Move both characters to the same/adjacent location, add \`via "<channel>"\`, or add \`override because "..."\`.`,
+          });
+          return;
+        }
+      }
+    }
+  }
+
+  const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : currSnap;
+  setOwn(tgtCh.knowledge, factId, newState);
+  if (!decCh.beliefs) decCh.beliefs = {};
+  let targetBeliefs = getOwn(decCh.beliefs, stmt.target.name);
+  if (!targetBeliefs) {
+    targetBeliefs = {};
+    setOwn(decCh.beliefs, stmt.target.name, targetBeliefs);
+  }
+  setOwn(targetBeliefs, factId, newState);
+  sceneTouchedFacts.add(factId);
+  recordBlame(`characters.${stmt.target.name}.knowledge[${factId}]`, stmt.span, sceneIdx);
+  recordBlame(`characters.${decCharId}.beliefs.${stmt.target.name}[${factId}]`, stmt.span, sceneIdx);
+  const viaSuffix = stmt.via ? ` via "${stmt.via.value}"` : "";
+  sceneStepLog.push(
+    `[deceive] ${decPersonaId ?? decCharId} deceived ${stmt.target.name} about ${factId} as ${newState}${viaSuffix}`,
+  );
+  syncSceneFacts(stmt.span, true);
+  if (needsStepSnapshot()) checkStepLaws(stmt.span, beforeStep);
 }

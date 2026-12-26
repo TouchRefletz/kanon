@@ -168,6 +168,33 @@ function parseSnapshot(raw: unknown, label: string): Snapshot {
       }
       setOwn(knowledge, fId, fState);
     }
+    let beliefs: Record<string, Record<string, EpistemicState>> | undefined;
+    const rawBeliefs = getOwn(cRaw, "beliefs");
+    if (rawBeliefs !== undefined) {
+      if (!isPlainObject(rawBeliefs)) {
+        throw new StateCheckpointError(
+          `Invalid checkpoint '${label}.characters.${id}.beliefs': expected object.`,
+        );
+      }
+      beliefs = {};
+      for (const [tId, fMapRaw] of Object.entries(rawBeliefs)) {
+        if (!isPlainObject(fMapRaw)) {
+          throw new StateCheckpointError(
+            `Invalid checkpoint '${label}.characters.${id}.beliefs.${tId}': expected object.`,
+          );
+        }
+        const fMap: Record<string, EpistemicState> = {};
+        for (const [fId, fState] of Object.entries(fMapRaw)) {
+          if (typeof fState !== "string" || !isEpistemicState(fState)) {
+            throw new StateCheckpointError(
+              `Invalid checkpoint '${label}.characters.${id}.beliefs.${tId}.${fId}': expected valid EpistemicState.`,
+            );
+          }
+          setOwn(fMap, fId, fState);
+        }
+        setOwn(beliefs, tId, fMap);
+      }
+    }
     if (goal !== undefined && typeof goal !== "string") {
       throw new StateCheckpointError(
         `Invalid checkpoint '${label}.characters.${id}.goal': expected string.`,
@@ -187,6 +214,7 @@ function parseSnapshot(raw: unknown, label: string): Snapshot {
       goal: goal ?? "",
       ...(typeof arc === "string" && arc.length > 0 ? { arc } : {}),
       knowledge,
+      ...(beliefs && Object.keys(beliefs).length > 0 ? { beliefs } : {}),
       custom,
     });
   }
@@ -639,6 +667,17 @@ export function formatStateMarkdown(
       lines.push(
         `- **Knowledge (non-Unaware):** ${knownFacts.map(([fId, st]) => `\`${fId}:${st}\``).join(", ")}`,
       );
+    }
+    if (ch.beliefs) {
+      const entries: string[] = [];
+      for (const [tId, fMap] of Object.entries(ch.beliefs).sort(([a], [b]) => a.localeCompare(b))) {
+        for (const [fId, st] of Object.entries(fMap).sort(([a], [b]) => a.localeCompare(b))) {
+          if (st !== "Unaware") entries.push(`\`${tId}.${fId}:${st}\``);
+        }
+      }
+      if (entries.length > 0) {
+        lines.push(`- **2nd-Order Beliefs:** ${entries.join(", ")}`);
+      }
     }
     lines.push(``);
   };

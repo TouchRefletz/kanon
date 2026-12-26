@@ -16,7 +16,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.8.5-EF4444?style=flat-square&labelColor=18181B" alt="Version v0.8.5" />
+  <img src="https://img.shields.io/badge/version-v0.9.0-EF4444?style=flat-square&labelColor=18181B" alt="Version v0.9.0" />
   <a href="https://github.com/TouchRefletz/kanon/actions/workflows/ci.yml">
     <img src="https://github.com/TouchRefletz/kanon/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
   </a>
@@ -246,6 +246,8 @@ scene "Midnight_Handoff" {
 | `join` / `leave` | `join <Char> <Faction>` / `leave <Char> <Faction>` |
 | `destroy <item> [by <Actor>]` | Marks an item as destroyed and releases contained items to its previous location |
 | `learn <char> <fact> as <state> [from <source> [via "<channel>"]]` | Records epistemic updates with provenance (`NoTelepathicKnowledge` checked) |
+| `infer <obs> <target>.knowledge[<fact>] as <state> [via "<evidence>"]` | Updates 2nd-order belief (`obs.thinks(target.knowledge[fact])`) |
+| `deceive <dec> <target> about <fact> as <state> [via "<channel>"]` | Updates both `target.knowledge[fact]` and `dec`'s 2nd-order belief (`EpistemicError` & `NoTelepathicKnowledge` checked) |
 | `observe <char> <fact> [as <state>] [of <target>] [via "<evidence>"]` | Records direct in-scene discovery (`via` required without `of`; secrets require `of <target>`) |
 | `forget <char> <fact>` | Removes or downgrades knowledge (amnesia, memory wipes, cover-ups) |
 | `checkpoint <name>` / `rewind <name> [keeping knowledge of ...]` | Snapshots and rewinds state for time loops & alternate branches |
@@ -257,7 +259,7 @@ scene "Midnight_Handoff" {
 
 ### Operators, Epistemics & Safety
 
-- **Epistemic states:** `Knows`, `KnowsFalse`, `Believes`, `Disbelieves`, `Suspects`, `Unaware` (structural equality with `Unaware` normalization).
+- **Epistemic states & Theory of Mind:** `Knows`, `KnowsFalse`, `Believes`, `Disbelieves`, `Suspects`, `Unaware`, plus 2nd-order beliefs (`A.thinks(B.knowledge[F])`, `state.beliefs`, `infer`, `deceive`).
 - **Logical & temporal operators:** `implies` (lowest precedence, right-associative, short-circuiting), `prev.*`, `forall`, `exists`, `count`, `once`, `eventually`, `within`.
 - **Built-in physical/narrative laws:** `PhysicalTransfer`, `NoTelepathicKnowledge`, `ImpossibleTravel` (Dijkstra weighted travel time), `UbiquityError`, `DeadSpeakerError`, `DivisionByZeroError`, `NumericOverflowError`.
 - **Static & runtime safety:** Unicode identifiers (full support for accented names), static null-safety with narrowing and optional chaining (`?.`), prototype-pollution isolation, and CRLF/LF-normalized content hashing.

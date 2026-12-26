@@ -310,6 +310,45 @@ export function mergeConcurrentSnapshots(
       }
     }
 
+    if (baseCh.beliefs || aCh.beliefs || bCh.beliefs) {
+      const targetIds = new Set([
+        ...Object.keys(baseCh.beliefs ?? {}),
+        ...Object.keys(aCh.beliefs ?? {}),
+        ...Object.keys(bCh.beliefs ?? {}),
+      ]);
+      const mergedBeliefs: Record<string, Record<string, import("../types.js").EpistemicState>> = {};
+      for (const tId of targetIds) {
+        const bMap = getOwn(baseCh.beliefs, tId) ?? {};
+        const aMap = getOwn(aCh.beliefs, tId) ?? {};
+        const cMap = getOwn(bCh.beliefs, tId) ?? {};
+        const fKeys = new Set([...Object.keys(bMap), ...Object.keys(aMap), ...Object.keys(cMap)]);
+        const outMap: Record<string, import("../types.js").EpistemicState> = {};
+        for (const fk of fKeys) {
+          const val = mergeScalarField(
+            `${charId}.thinks(${tId}.knowledge[${fk}])`,
+            getOwn(bMap, fk) ?? "Unaware",
+            getOwn(aMap, fk) ?? "Unaware",
+            getOwn(cMap, fk) ?? "Unaware",
+            sceneAName,
+            sceneBName,
+            span,
+            diagnostics,
+          );
+          if (val !== "Unaware" || getOwn(bMap, fk) !== undefined) {
+            setOwn(outMap, fk, val);
+          }
+        }
+        if (Object.keys(outMap).length > 0) {
+          setOwn(mergedBeliefs, tId, outMap);
+        }
+      }
+      if (Object.keys(mergedBeliefs).length > 0) {
+        mCh.beliefs = mergedBeliefs;
+      } else {
+        delete mCh.beliefs;
+      }
+    }
+
     const cKeys = new Set([
       ...Object.keys(baseCh.custom),
       ...Object.keys(aCh.custom),
