@@ -112,7 +112,7 @@ Traits accept `for character`, `for item`, or no target (`any`), and support `co
 ### Characters & Personas
 
 ```kanon
-character Elena [Investigator] {
+character Elena: Investigator {
   name = "Elena Vance"
   bio  = "Methodical archivist who protects the foundation's records."
   arc  = "From cautious observer to whistleblower."
@@ -165,7 +165,7 @@ law VaultTriggersAlarm on scene {
 
 law MaskNeverDroppedWithWitness on step {
   rule = (prev.Elena.persona == NightCourier && Elena.persona == null)
-    implies !exists w: Character where w != Elena && w.alive && w.location == Elena.location
+    implies !exists w: Character => w != Elena && w.alive && w.location == Elena.location
   description = "Unmasking in front of a witness breaks secret identity rules immediately."
 }
 

@@ -28,7 +28,16 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Verify CLI
+      - name: Run test suite
+        run: npm test
+
+      - name: Verify public examples
         run: |
           node dist/cli.js --version
           node dist/cli.js --help
+          node dist/cli.js check examples/01-glass-observatory/observatory.kn --strict
+          node dist/cli.js verify-source examples/01-glass-observatory/observatory.kn --source examples/01-glass-observatory/script.md --deterministic-only --strict
+          node dist/cli.js check examples/02-orbital-station --finale --strict
+          node dist/cli.js check examples/03-chronicle-loop/clockwork_loop.kn --strict
+          node dist/cli.js export examples/01-glass-observatory/observatory.kn --format fountain >/dev/null
+          node dist/cli.js audit examples/01-glass-observatory/observatory.kn --dry-run >/dev/null

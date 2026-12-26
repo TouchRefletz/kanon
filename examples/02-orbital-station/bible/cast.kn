@@ -1,0 +1,24 @@
+character Maya: CrewMember {
+  name = "Maya Chen"
+  bio  = "Chief engineer aboard Relay Station Seven."
+  goal = "Keep life support online until rescue arrives."
+  state {
+    alive    = true
+    location = Bridge
+  }
+}
+
+character Devon: CrewMember {
+  name = "Devon Brooks"
+  bio  = "Communications specialist who stays calm under pressure."
+  goal = "Transmit the emergency beacon before the batteries fail."
+  state {
+    alive    = true
+    location = Airlock
+  }
+}
+
+item BeaconKey {
+  name  = "Emergency Beacon Key"
+  owner = Maya
+}

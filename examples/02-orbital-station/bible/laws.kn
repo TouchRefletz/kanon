@@ -1,0 +1,9 @@
+law DistressMustBeAnswered on series {
+  rule = eventually(world.beacon_sent)
+  description = "Before the season finale closes, the station must transmit its distress beacon."
+}
+
+law AirlockSealedInEmergency on scene {
+  rule = world.airlock_sealed
+  description = "The outer airlock must stay sealed during an active coolant emergency."
+}

@@ -1,0 +1,131 @@
+// Glass Observatory — core Kanon showcase:
+// spatial graph, ephemeral location, traits, predicates, facts, persona,
+// on-step & on-scene laws, axiom, override, mediated dialogue, and @source anchors.
+
+location Observatory
+location ArchiveRoom {
+  adjacent = [Observatory]
+  monitors = [Observatory]
+}
+ephemeral location ServiceTunnel {
+  adjacent = [Observatory, ArchiveRoom]
+}
+
+fact VaultCipher {
+  truth = true
+  known_by = [Director]
+  keywords = ["cipher", "vault", "code"]
+  description = "Six-digit rotating cipher protecting the observatory vault."
+}
+
+fact ClaraIsNightOwl {
+  truth = true
+  description = "Archivist Clara Mercer operates under the Night Owl callsign."
+}
+
+event fact AlarmTripped {
+  truth = world.alarm_active
+  description = "The silent perimeter alarm is currently active."
+}
+
+trait Staff for character {
+  const clearance: Int = 1
+  knowledge = { AlarmTripped: Unaware }
+}
+
+pred CoLocated(a: Character, b: Character) =
+  a.location != null && a.location == b.location
+
+character Clara: Staff {
+  name = "Clara Mercer"
+  bio  = "Methodical archivist who notices every hairline anomaly."
+  arc  = "From cautious custodian to covert whistleblower."
+  goal = "Recover the star map without compromising her cover."
+  state {
+    alive    = true
+    location = Observatory
+  }
+}
+
+character Julian: Staff {
+  name = "Julian Park"
+  bio  = "Security engineer loyal to the people inside the archive."
+  goal = "Keep Clara's extraction quiet and traceable only to dead leads."
+  state {
+    alive    = true
+    location = ArchiveRoom
+  }
+}
+
+character Director: Staff {
+  name = "Dr. Arthur Lin"
+  bio  = "Observatory director who trusts the diagnostics board more than people."
+  state {
+    alive    = true
+    location = Observatory
+  }
+}
+
+persona NightOwl of Clara {
+  name   = "Night Owl"
+  bio    = "Anonymous mask worn during unauthorized vault retrievals."
+  secret = ClaraIsNightOwl
+}
+
+item StarMap {
+  name     = "Original Star Map"
+  owner    = Director
+  keywords = ["map", "star", "chart"]
+}
+
+item CommBadge {
+  name  = "Encrypted Comm Badge"
+  owner = Clara
+}
+
+world {
+  var alarm_active: Bool = false
+  var vault_opened: Bool = false
+}
+
+law VaultRequiresAlarm on scene {
+  rule = (!prev.world.vault_opened && world.vault_opened) implies world.alarm_active
+  description = "Opening the vault normally triggers the silent alarm."
+}
+
+law UnmaskRequiresPrivacy on step {
+  rule = (prev.Clara.persona == NightOwl && Clara.persona == null)
+    implies !exists w: Character => w != Clara && w.alive && w.location == Clara.location
+  description = "Dropping a masked persona in front of a living witness breaks cover immediately."
+}
+
+axiom DeadStayDead {
+  rule = forall c: Character where prev.c.alive == false => c.alive == false
+  description = "Deceased characters cannot return to life."
+}
+
+scene "Roof_Entry" @source L3-L6 {
+  assume Clara as NightOwl
+  move Clara to ServiceTunnel
+  observe Clara VaultCipher via "spotted sticky note on maintenance panel"
+  dialogue NightOwl through CommBadge: "Maintenance panel is unlocked. The cipher is taped right behind the hinge."
+  move Clara to Observatory
+}
+
+scene "Vault_Bypass" @source L8-L11 {
+  requires StarMap.owner == Director
+  set world.vault_opened = true by NightOwl
+  override VaultRequiresAlarm
+    because "Clara bridged the reed switch with copper foil before sliding the panel open."
+  transfer StarMap to Clara
+  dialogue Director: "Diagnostics are green. Nobody touched the outer vault tonight."
+}
+
+scene "Safe_Extraction" @source L13-L17 {
+  move Clara to ServiceTunnel
+  unmask Clara
+  move Clara to ArchiveRoom
+  learn Julian VaultCipher as Knows from Clara via "whisper"
+  dialogue Clara: "I have the star map. Copy the cipher before the patrol cycles back."
+  dialogue Julian: "Locked in. Walk out like we never left the archives."
+}

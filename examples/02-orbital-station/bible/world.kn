@@ -1,0 +1,25 @@
+location Bridge
+location Airlock {
+  adjacent = [Bridge]
+}
+location MedBay {
+  adjacent = [Bridge]
+}
+
+trait CrewMember for character {
+  const rank: String = "Officer"
+}
+
+pred CoLocated(a: Character, b: Character) =
+  a.location != null && a.location == b.location
+
+fact ReactorLeak {
+  truth = true
+  keywords = ["reactor", "leak", "coolant"]
+  description = "A slow coolant leak is draining auxiliary power in Sector B."
+}
+
+world {
+  var beacon_sent: Bool = false
+  var airlock_sealed: Bool = true
+}

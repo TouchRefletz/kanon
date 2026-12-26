@@ -107,26 +107,37 @@ npm run build
 
 ```bash
 # Deterministic check on a single script
-node dist/cli.js check episode01.kn
+node dist/cli.js check examples/01-glass-observatory/observatory.kn --strict
 
-# Verify a multi-episode series chain and enforce closing series-wide obligations
-node dist/cli.js check episodes/ --finale
+# See hard continuity diagnostics on a deliberately broken script
+node dist/cli.js check examples/01-glass-observatory/broken_continuity.kn
 
-# Export compiled canon state as a Markdown writer dossier
-node dist/cli.js state episodes/ep02.kn --format md
+# Verify scene-by-scene fidelity against a Markdown source (0 tokens)
+node dist/cli.js verify-source examples/01-glass-observatory/observatory.kn \
+  --source examples/01-glass-observatory/script.md --deterministic-only --strict
 
 # Export compiled scenes deterministically to Fountain screenplay format (0 tokens)
-node dist/cli.js export episodes/ep02.kn --format fountain --out ep02.fountain
+node dist/cli.js export examples/01-glass-observatory/observatory.kn --format fountain --out observatory.fountain
 
-# Verify scene-by-scene fidelity against a .md or .fountain source
-node dist/cli.js verify-source episodes/ep02.kn --source sources/ep02.md --deterministic-only
+# Check a multi-episode series chain and close series-wide obligations
+node dist/cli.js check examples/02-orbital-station --finale --strict
 
 # Inspect the semantic audit payload offline (no API key required)
-node dist/cli.js audit episode01.kn --dry-run
+node dist/cli.js audit examples/01-glass-observatory/observatory.kn --dry-run
 
-# Generate a forensic report across a directory of audited episodes
-node dist/cli.js report episodes/ --format md
+# Run the public test suite (builds + compiles tests + runs node:test)
+npm test
 ```
+
+### Examples
+
+See [`examples/README.md`](./examples/README.md) for runnable instructions.
+
+| Example | What it shows |
+| :--- | :--- |
+| [`examples/01-glass-observatory/`](./examples/01-glass-observatory/) | Core DSL, `ephemeral location`, `persona`, `on step` / `on scene` laws, `axiom`, `override`, mediated dialogue, `@source` anchors, Fountain export, and `broken_continuity.kn` |
+| [`examples/02-orbital-station/`](./examples/02-orbital-station/) | Multi-episode series (`bible/` + `import` + `continues`), `on series` obligations, `--finale`, and JSON checkpoints (`--from-state`) |
+| [`examples/03-chronicle-loop/`](./examples/03-chronicle-loop/) | `checkpoint` / `rewind` with selective memory retention, isolated `flashback scene`, and `forget` |
 
 > **Tip:** You can also run the CLI via `npm run kanon -- <command>`, or link the `kanon` binary locally with `npm link`.
 
@@ -345,6 +356,11 @@ kanon/
 ├── docs/
 │   ├── LANGUAGE.md            # Concise .kn syntax, types, epistemics & commands guide
 │   └── WORKFLOW.md            # Practical CLI, series checkpoints, verify-source & audit guide
+├── examples/
+│   ├── 01-glass-observatory/  # Core DSL, personas, on-step laws, @source, Fountain & broken demo
+│   ├── 02-orbital-station/    # Multi-episode series (bible/, import, continues, --finale)
+│   ├── 03-chronicle-loop/     # Time loops (checkpoint/rewind), flashback & forget
+│   └── README.md              # Runnable example commands
 ├── src/
 │   ├── core/                  # Pure, zero-dependency compiler & runtime (browser-safe)
 │   │   ├── lexer.ts           # Unicode-aware tokenizer
@@ -372,17 +388,23 @@ kanon/
 │   │   └── verifySourceCacheFs.ts # Atomic .verify-source.lock persistence
 │   ├── fs/                    # Node.js filesystem adapters for imports & checkpoints
 │   └── cli.ts                 # CLI entry point (check, state, export, verify-source, audit, report, dismiss)
+├── tests/
+│   ├── compiler.test.ts       # Purity guard, type/epistemic/law/time-loop/checkpoint tests
+│   ├── auditor_and_fidelity.test.ts # Surgical hashing, mocked Decisions API, lockfiles & Fountain round-trip
+│   └── cli_and_examples.test.ts     # End-to-end CLI & public example checks
 ├── .env.example
 ├── .github/workflows/ci.yml   # GitHub Actions CI (Node 20 & 22)
 ├── LICENSE
 ├── package.json
-└── tsconfig.json
+├── tsconfig.json
+└── tsconfig.test.json
 ```
 
-### Building
+### Building & Testing
 
 ```bash
-npm run build
+npm run build   # Strict TypeScript compile to dist/
+npm test        # Build + compile tests/ to .test-dist/ + run node:test suite
 ```
 
 Kanon compiles with strict TypeScript (`strict: true`, `noUncheckedIndexedAccess: true`) targeting `ES2022` / `NodeNext` with zero runtime dependencies.

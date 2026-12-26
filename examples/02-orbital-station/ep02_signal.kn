@@ -1,0 +1,13 @@
+continues "ep01_blackout.kn"
+
+scene "Final_Alignment" {
+  requires BeaconKey.owner == Devon
+  action Devon: "Devon aligns the high-gain dish and inserts the beacon key."
+  dialogue Devon: "Carrier wave is stable. Sending the burst now."
+}
+
+scene "Beacon_Live" {
+  set world.beacon_sent = true by Devon
+  requires world.beacon_sent
+  dialogue Maya: "Signal confirmed on relay four. Someone is going to hear us."
+}

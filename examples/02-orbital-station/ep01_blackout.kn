@@ -1,0 +1,15 @@
+import "bible/world.kn"
+import "bible/cast.kn"
+import "bible/laws.kn"
+
+scene "Power_Drop" {
+  observe Maya ReactorLeak via "coolant gauge fell below twelve percent"
+  dialogue Maya: "Auxiliary power is fading. I need the beacon key down to the comms console."
+}
+
+scene "Airlock_Handoff" {
+  move Devon to Bridge
+  learn Devon ReactorLeak as Knows from Maya via "intercom briefing"
+  transfer BeaconKey to Devon
+  dialogue Devon: "Got the key. I will prime the transmitter on the next rotation."
+}

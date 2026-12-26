@@ -1,0 +1,48 @@
+// Deliberately broken continuity script.
+// Run `node dist/cli.js check examples/01-glass-observatory/broken_continuity.kn`
+// to inspect Kanon's deterministic diagnostics.
+
+location Lab
+location Courtyard
+
+fact LaunchCode {
+  truth = true
+  description = "Restricted override sequence for the observatory dome."
+}
+
+character Victor {
+  name = "Victor Hale"
+  state {
+    alive    = false
+    location = Lab
+  }
+}
+
+character Elena {
+  name = "Elena Ward"
+  state {
+    alive    = true
+    location = Courtyard
+  }
+}
+
+world {
+  var hatch_open: Bool = false
+  var depressurized: Bool = false
+}
+
+law HatchRequiresDepressurization on scene {
+  rule = (!prev.world.hatch_open && world.hatch_open) implies world.depressurized
+  description = "The pressure hatch cannot open while the dome is still pressurized."
+}
+
+scene "Broken_Finale" {
+  // 1. LawViolationError: opens hatch without depressurizing
+  set world.hatch_open = true by Elena
+
+  // 2. NoTelepathicKnowledge: learns a non-public fact with no source or override
+  learn Elena LaunchCode as Knows
+
+  // 3. DeadSpeakerError: deceased character speaks
+  dialogue Victor: "Everything is going according to plan."
+}

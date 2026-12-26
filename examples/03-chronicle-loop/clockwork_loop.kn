@@ -1,0 +1,64 @@
+// Chronicle Loop — time loops, selective memory retention, flashbacks, and forget.
+
+location Clocktower
+location Workshop {
+  adjacent = [Clocktower]
+}
+
+fact FuseSequence {
+  truth = true
+  description = "The brass fuse must be pulled counterclockwise before the chime."
+}
+
+fact OldBlueprint {
+  truth = true
+  known_by = [Nadia]
+  description = "The tower's counterweight was redesigned fifty years ago."
+}
+
+character Nadia {
+  name = "Nadia Okafor"
+  bio  = "Horologist trapped inside a failing midnight chime."
+  state {
+    alive    = true
+    location = Clocktower
+  }
+}
+
+character Leo {
+  name = "Leo Grant"
+  bio  = "Apprentice mechanic who forgets every reset."
+  state {
+    alive    = true
+    location = Clocktower
+  }
+}
+
+world {
+  var tower_collapsed: Bool = false
+}
+
+scene "First_Attempt" {
+  checkpoint BeforeCollapse
+  observe Nadia FuseSequence via "read the etched brass dial"
+  learn Leo FuseSequence as Knows from Nadia via "shout over the gears"
+  set world.tower_collapsed = true by Nadia
+
+  // Roll back the physical world while preserving only Nadia's memory
+  rewind BeforeCollapse keeping knowledge of [Nadia]
+  requires !world.tower_collapsed && Nadia.knowledge[FuseSequence] == Knows && Leo.knowledge[FuseSequence] == Unaware
+  dialogue Nadia: "Wait... I still remember the dial, and Leo does not."
+}
+
+flashback scene "Apprentice_Year" from initial at Workshop with [Nadia] {
+  requires Nadia.knowledge[OldBlueprint] == Knows
+  dialogue Nadia: "The counterweight never matched the town drawings."
+}
+
+scene "Clean_Disarm" {
+  learn Leo FuseSequence as Knows from Nadia via "whisper"
+  dialogue Leo: "Counterclockwise before the chime. Clear."
+  forget Leo FuseSequence
+  requires Leo.knowledge[FuseSequence] == Unaware
+  dialogue Nadia: "Better that he never remembers how close it was."
+}
