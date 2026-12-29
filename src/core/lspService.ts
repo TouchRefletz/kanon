@@ -66,8 +66,10 @@ const LSP_KIND = {
 const IDENT_CHAR_RE = /^[\p{ID_Start}\p{ID_Continue}_]$/u;
 
 const TOP_LEVEL_KEYWORDS: readonly { label: string; detail: string }[] = [
-  { label: "import", detail: 'import "path/to/bible.kn"' },
+  { label: "import", detail: 'import "path/to/bible.kn" | "bible/*.kn"' },
   { label: "continues", detail: 'continues "ep01.kn" | "state.json"' },
+  { label: "declare", detail: "Forward-declare a symbol signature (header stub)" },
+  { label: "extend", detail: "Extend an existing location, fact, character, or item" },
   { label: "location", detail: "Declare a spatial node" },
   { label: "ephemeral location", detail: "Declare a temporary episode-only location" },
   { label: "relation", detail: "Declare a directed or symmetric character relation" },
@@ -120,6 +122,18 @@ const SCENE_KEYWORDS: readonly { label: string; detail: string }[] = [
   { label: "rewind", detail: "rewind <Label> [keeping knowledge of all | [...]]" },
   { label: "override", detail: 'override [permanent] <Law> because "..."' },
   { label: "allow", detail: 'allow <category> because "..."' },
+  { label: "setup", detail: 'setup <Id> "<description>" [involving [...]]' },
+  { label: "payoff", detail: "payoff <Id>" },
+  { label: "involving", detail: "involving [<Entity>, ...]" },
+  { label: "@shot", detail: '@shot <type> [on <Target>] [angle "..."] [mood "..."] [note "..."]' },
+  { label: "implies", detail: "Logical implication operator (A implies B)" },
+  { label: "forall", detail: "forall x: Type where <cond> => <expr>" },
+  { label: "exists", detail: "exists x: Type where <cond> => <expr>" },
+  { label: "where", detail: "Filter clause in quantifiers" },
+  { label: "count", detail: "count x: Type where <cond>" },
+  { label: "once", detail: "Temporal operator: true in at least one prior state" },
+  { label: "eventually", detail: "Temporal operator: true before scene/series end" },
+  { label: "within", detail: "Temporal operator: within(N | 30m, <expr>)" },
   { label: "action", detail: 'action [<Actor>:] "..."' },
   { label: "dialogue", detail: 'dialogue <Speaker> [through <Vessel>]: "..."' },
   { label: "world", detail: "Global mutable world state" },
@@ -257,6 +271,22 @@ function getSnapshotAtLine(
   const checked = compileResult.checked!;
   const sceneIndex = findSceneIndexAtLine(checked, activeFile, oneBasedLine);
   if (sceneIndex >= 0) {
+    if (compileResult.stepTrace && compileResult.stepTrace.length > 0) {
+      const sceneSteps = compileResult.stepTrace.filter((s) => s.sceneIndex === sceneIndex);
+      let chosen: Snapshot | null = null;
+      for (const step of sceneSteps) {
+        if (step.span.start.line <= oneBasedLine) {
+          chosen = step.snapshotAfter;
+        } else {
+          break;
+        }
+      }
+      if (chosen) {
+        return { snapshot: chosen, sceneIndex };
+      }
+      const beforeScene = compileResult.snapshots[sceneIndex] ?? checked.initialSnapshot;
+      return { snapshot: beforeScene, sceneIndex };
+    }
     const snap =
       compileResult.snapshots[sceneIndex + 1] ??
       compileResult.snapshots[sceneIndex] ??
@@ -388,8 +418,63 @@ export function getLspDefinition(
   const checked = compileResult.checked;
   if (!checked) return null;
 
+  const lineText = getSourceLine(source, pos.line);
+
+  // Go-to-definition for `import "..."` and `continues "..."` string literals
+  const modMatch = /^\s*(?:import|continues)\s+"([^"]+)"/.exec(lineText);
+  if (modMatch && modMatch[1]) {
+    const spec = modMatch[1];
+    const startCol = lineText.indexOf('"') + 1;
+    const endCol = startCol + spec.length;
+    if (pos.character >= startCol && pos.character <= endCol) {
+      const normSpec = normalizeModulePath(spec);
+      for (const fileKey of Object.keys(compileResult.sourcesByFile)) {
+        const normKey = normalizeModulePath(fileKey);
+        if (normKey === normSpec || normKey.endsWith(`/${normSpec}`)) {
+          return {
+            file: fileKey,
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+          };
+        }
+      }
+    }
+  }
+
+  // Go-to-definition for scene names in `after "Scene"` / `concurrent with "Scene"`
+  const quoteMatch = /(?:after|concurrent\s+with)\s+"([^"]+)"/.exec(lineText);
+  if (quoteMatch && quoteMatch[1]) {
+    const targetSceneName = quoteMatch[1];
+    const qStart = lineText.indexOf(`"${targetSceneName}"`) + 1;
+    const qEnd = qStart + targetSceneName.length;
+    if (pos.character >= qStart && pos.character <= qEnd) {
+      const targetScene = checked.scenes.find((s) => s.name === targetSceneName);
+      if (targetScene) {
+        return { file: targetScene.nameSpan.file, range: spanToLspRange(targetScene.nameSpan) };
+      }
+    }
+  }
+
   const hit = extractWordAt(source, pos);
   if (!hit) return null;
+
+  // Go-to-definition for `world.<var>`
+  if (hit.qualifier === "world" && checked.worldVarSpans) {
+    const wSpan = getOwn(checked.worldVarSpans, hit.word);
+    if (wSpan) {
+      return { file: wSpan.file, range: spanToLspRange(wSpan) };
+    }
+  }
+
+  // Go-to-definition for `payoff <Id>` -> `setup <Id>`
+  if (/^\s*payoff\s+/.test(lineText)) {
+    for (const sc of checked.scenes) {
+      for (const stmt of sc.statements) {
+        if (stmt.kind === "SetupStmt" && stmt.id.name === hit.word) {
+          return { file: stmt.id.span.file, range: spanToLspRange(stmt.id.span) };
+        }
+      }
+    }
+  }
 
   const sym = checked.symbols.get(hit.word);
   if (!sym) return null;

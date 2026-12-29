@@ -1,7 +1,8 @@
-import type { ActionStmt, DialogueStmt, SceneDecl, SceneStmt } from "./ast.js";
+import type { ActionStmt, DialogueStmt, Expr, SceneDecl, SceneStmt } from "./ast.js";
 import type { CheckedProgram } from "./checker.js";
 import type { CompileResult } from "./compiler.js";
 import { getOwn, setOwn } from "./safeRecord.js";
+import { KANON_VERSION } from "./version.js";
 
 export interface FountainExportOptions {
   title?: string;
@@ -170,14 +171,51 @@ function formatActionLine(
   return line;
 }
 
+function formatCompactExpr(expr: Expr): string {
+  switch (expr.kind) {
+    case "BoolLit":
+    case "IntLit":
+    case "FloatLit":
+      return String(expr.value);
+    case "StringLit":
+      return JSON.stringify(expr.value);
+    case "NullLit":
+      return "null";
+    case "IdentExpr":
+      return expr.name;
+    case "MemberExpr":
+      return `${formatCompactExpr(expr.object)}${expr.optional ? "?." : "."}${expr.property.name}`;
+    case "UnaryExpr":
+      return `${expr.op}${formatCompactExpr(expr.operand)}`;
+    case "BinaryExpr":
+      return `${formatCompactExpr(expr.left)} ${expr.op} ${formatCompactExpr(expr.right)}`;
+    default:
+      return "...";
+  }
+}
+
+function formatSceneTimingNote(scene: SceneDecl): string | null {
+  const parts: string[] = [];
+  if (scene.atTime) parts.push(`at_time "${scene.atTime.raw}"`);
+  if (scene.duration) parts.push(`duration ${scene.duration.raw}`);
+  if (scene.after) {
+    const off = scene.after.offsetMinutes > 0 ? ` + ${scene.after.offsetMinutes}m` : "";
+    parts.push(`after "${scene.after.sceneName}"${off}`);
+  }
+  if (scene.concurrentWith) {
+    parts.push(`concurrent with "${scene.concurrentWith.sceneName}"`);
+  }
+  return parts.length > 0 ? `time: ${parts.join(", ")}` : null;
+}
+
 function formatStructuralNote(stmt: SceneStmt): string | null {
   switch (stmt.kind) {
     case "RequiresStmt":
       return `requires ${stmt.exprSource}`;
     case "SetStmt":
-      return `set ${stmt.target.object.name}.${stmt.target.field.name}${stmt.actor ? ` by ${stmt.actor.name}` : ""}`;
+      return `set ${stmt.target.object.name}.${stmt.target.field.name} = ${formatCompactExpr(stmt.value)}${stmt.actor ? ` by ${stmt.actor.name}` : ""}`;
     case "BatchSetStmt":
-      return `set [${stmt.objects.map((o) => o.name).join(", ")}].${stmt.field.name}${stmt.actor ? ` by ${stmt.actor.name}` : ""}`;
+      return `set [${stmt.objects.map((o) => o.name).join(", ")}].${stmt.field.name} = ${formatCompactExpr(stmt.value)}${stmt.actor ? ` by ${stmt.actor.name}` : ""}`;
     case "MoveStmt":
       return `move ${stmt.characters.map((c) => c.name).join(", ")} to ${stmt.to?.name ?? "null"}`;
     case "TransferStmt":
@@ -225,19 +263,24 @@ function formatStructuralNote(stmt: SceneStmt): string | null {
     case "AllowStmt":
       return `allow ${stmt.category.name} because "${stmt.reason}"`;
     case "SetRelationStmt":
-      return `set ${stmt.relation.name}(${stmt.from.name}, ${stmt.to.name})${stmt.actor ? ` by ${stmt.actor.name}` : ""}`;
+      return `set ${stmt.relation.name}(${stmt.from.name}, ${stmt.to.name}) = ${formatCompactExpr(stmt.value)}${stmt.actor ? ` by ${stmt.actor.name}` : ""}`;
     case "JoinFactionStmt":
       return `join ${stmt.character.name} ${stmt.faction.name}`;
     case "LeaveFactionStmt":
       return `leave ${stmt.character.name} ${stmt.faction.name}`;
     case "TransferResourceStmt":
-      return `transfer ${stmt.resource.name} from ${stmt.from.name} to ${stmt.to.name}`;
+      return `transfer ${formatCompactExpr(stmt.amount)} ${stmt.resource.name} from ${stmt.from.name} to ${stmt.to.name}`;
     case "ConsumeResourceStmt":
-      return `consume ${stmt.resource.name} from ${stmt.owner.name}`;
+      return `consume ${formatCompactExpr(stmt.amount)} ${stmt.resource.name} from ${stmt.owner.name}`;
     case "GrantResourceStmt":
-      return `grant ${stmt.resource.name} to ${stmt.owner.name}`;
-    case "SetupStmt":
-      return `setup ${stmt.id.name}: "${stmt.description.value}"`;
+      return `grant ${formatCompactExpr(stmt.amount)} ${stmt.resource.name} to ${stmt.owner.name}`;
+    case "SetupStmt": {
+      const inv =
+        stmt.involving && stmt.involving.length > 0
+          ? ` involving [${stmt.involving.map((i) => i.name).join(", ")}]`
+          : "";
+      return `setup ${stmt.id.name}: "${stmt.description.value}"${inv}`;
+    }
     case "PayoffStmt":
       return `payoff ${stmt.id.name}`;
     case "ActionStmt":
@@ -255,7 +298,7 @@ export function exportToFountain(
     return { text: "", sceneRanges: {} };
   }
 
-  const version = options?.version ?? "0.7.0";
+  const version = options?.version ?? KANON_VERSION;
   const includeNotes = Boolean(options?.includeNotes);
   const title = options?.title?.trim() || deriveTitle(compileResult.file);
   const baseName = getBasename(compileResult.file);
@@ -304,7 +347,25 @@ export function exportToFountain(
     lines.push(sceneHeading);
 
     const blocks: string[][] = [];
+    if (includeNotes) {
+      const timingNote = formatSceneTimingNote(scene);
+      if (timingNote) {
+        blocks.push([`[[${sanitizeNote(timingNote)}]]`]);
+      }
+    }
     for (const stmt of scene.statements) {
+      if (stmt.kind === "MoveStmt") {
+        const dest = stmt.to?.name ?? null;
+        for (const c of stmt.characters) {
+          const charId = resolveCharId(checked, c.name);
+          if (charId !== null) setOwn(charLocations, charId, dest);
+        }
+        if (includeNotes) {
+          const note = formatStructuralNote(stmt);
+          if (note) blocks.push([`[[${sanitizeNote(note)}]]`]);
+        }
+        continue;
+      }
       if (stmt.kind === "AssumeStmt") {
         const charId = resolveCharId(checked, stmt.character.name);
         if (charId !== null) activePersonas.set(charId, stmt.persona.name);

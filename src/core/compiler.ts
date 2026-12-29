@@ -1,13 +1,23 @@
 import type { AuditPayload } from "./auditPayload.js";
-import type { ContinuesDecl, Declaration, ImportDecl, Program, SceneDecl } from "./ast.js";
+import type {
+  ContinuesDecl,
+  Declaration,
+  ImportDecl,
+  LocationDecl,
+  Program,
+  SceneDecl,
+} from "./ast.js";
 import { check, type CheckedProgram, type EntityActiveFromScene, type Snapshot } from "./checker.js";
 import type { Diagnostic } from "./diagnostics.js";
-import { execute, type ExecuteOptions, type RecountReport } from "./engine.js";
+import type { SceneTimeInterval } from "./engine/clock.js";
+import { execute, type ExecuteOptions, type RecountReport, type StepTraceEntry } from "./engine.js";
 import { tokenize } from "./lexer.js";
 import {
+  isGlobOrDirSpecifier,
   ModuleResolutionError,
   type ModuleResolver,
   normalizeModulePath,
+  type ResolvedModule,
 } from "./moduleResolver.js";
 import { parse } from "./parser.js";
 import { hasOwn, setOwn, sha256Hex } from "./safeRecord.js";
@@ -18,6 +28,14 @@ import {
   StateCheckpointError,
 } from "./stateCheckpoint.js";
 
+export interface CachedParsedModule {
+  source: string;
+  program: Program;
+  diagnostics: Diagnostic[];
+}
+
+export type ModuleParseCache = Map<string, CachedParsedModule>;
+
 export interface CompileOptions {
   resolver?: ModuleResolver;
   finale?: boolean;
@@ -27,6 +45,8 @@ export interface CompileOptions {
   initialState?: KanonStateCheckpoint;
   auditScope?: "auto" | "scoped" | "full";
   maxAuditFacts?: number;
+  recordSteps?: boolean;
+  parseCache?: ModuleParseCache;
 }
 
 export interface CompileTimings {
@@ -55,6 +75,8 @@ export interface CompileResult {
   auditPayload: AuditPayload | null;
   finalState: KanonStateCheckpoint | null;
   recountReports?: RecountReport[];
+  stepTrace?: StepTraceEntry[];
+  sceneIntervals?: Record<string, SceneTimeInterval>;
   sourcesByFile: Record<string, string>;
   targetStartSceneIndex: number;
 }
@@ -105,29 +127,52 @@ export function compileKanon(
     };
   };
 
-  const totalStart = Date.now();
-  const lexStart = Date.now();
-  const lexed = tokenize(source, file);
-  const lexMs = Date.now() - lexStart;
-  diagnostics.push(...lexed.diagnostics);
+  const parseCache = options?.parseCache;
+  const resolver = options?.resolver;
+  const canonicalKey = (p: string): string =>
+    resolver?.canonicalize ? resolver.canonicalize(p) : normalizeModulePath(p);
+  const rootCanonical = canonicalKey(file);
 
-  const parseStart = Date.now();
-  const parsed = parse(lexed.tokens, source, file);
-  const parseMs = Date.now() - parseStart;
-  diagnostics.push(...parsed.diagnostics);
+  const totalStart = Date.now();
+  let lexMs = 0;
+  let parseMs = 0;
+  let rootProgram: Program;
+  const cachedRoot = parseCache?.get(rootCanonical);
+  if (cachedRoot && cachedRoot.source === source) {
+    rootProgram = cachedRoot.program;
+    diagnostics.push(...cachedRoot.diagnostics);
+  } else {
+    const lexStart = Date.now();
+    const lexed = tokenize(source, file);
+    lexMs = Date.now() - lexStart;
+    diagnostics.push(...lexed.diagnostics);
+
+    const parseStart = Date.now();
+    const parsed = parse(lexed.tokens, source, file);
+    parseMs = Date.now() - parseStart;
+    diagnostics.push(...parsed.diagnostics);
+    rootProgram = parsed.program;
+    if (parseCache) {
+      parseCache.set(rootCanonical, {
+        source,
+        program: rootProgram,
+        diagnostics: [...lexed.diagnostics, ...parsed.diagnostics],
+      });
+    }
+  }
 
   if (diagnostics.some((d) => d.severity === "error")) {
     return makeEarlyFailure();
   }
 
-  const hasImportsOrContinues = parsed.program.declarations.some(
+  const hasImportsOrContinues = rootProgram.declarations.some(
     (d) => d.kind === "ImportDecl" || d.kind === "ContinuesDecl",
   );
 
   // Fast path: single-file compilation with zero module linking overhead
   if (!hasImportsOrContinues) {
     const checkStart = Date.now();
-    const checkedRes = check(parsed.program, {
+    const checkedRes = check(rootProgram, {
       ...(options?.explicit !== undefined ? { explicit: options.explicit } : {}),
       ...(options?.strict !== undefined ? { strict: options.strict } : {}),
     });
@@ -145,6 +190,7 @@ export function compileKanon(
       ...(options?.initialState !== undefined ? { initialState: options.initialState } : {}),
       ...(options?.auditScope !== undefined ? { auditScope: options.auditScope } : {}),
       ...(options?.maxAuditFacts !== undefined ? { maxAuditFacts: options.maxAuditFacts } : {}),
+      ...(options?.recordSteps !== undefined ? { recordSteps: options.recordSteps } : {}),
       sourceHash: sha256Hex(normalizeNewlines(source)),
     };
     const execStart = Date.now();
@@ -178,28 +224,67 @@ export function compileKanon(
       ...(execRes.recountReports && execRes.recountReports.length > 0
         ? { recountReports: execRes.recountReports }
         : {}),
+      ...(execRes.stepTrace ? { stepTrace: execRes.stepTrace } : {}),
+      ...(execRes.sceneIntervals ? { sceneIntervals: execRes.sceneIntervals } : {}),
       sourcesByFile,
       targetStartSceneIndex: 0,
     };
   }
 
   // Multi-file path: resolve `continues` chain and `import` bible modules
-  const resolver = options?.resolver;
-  const canonicalKey = (p: string): string =>
-    resolver?.canonicalize ? resolver.canonicalize(p) : normalizeModulePath(p);
-
-  const rootCanonical = canonicalKey(file);
   const rootMod: ParsedModule = {
     path: file,
     canonicalPath: rootCanonical,
     source,
-    program: parsed.program,
+    program: rootProgram,
   };
 
   const parsedCache = new Map<string, ParsedModule>();
   parsedCache.set(rootCanonical, rootMod);
   const displayPathByCanonical = new Map<string, string>();
   displayPathByCanonical.set(rootCanonical, file);
+
+  const registerResolvedModule = (resolved: ResolvedModule): ParsedModule => {
+    const canon = resolved.canonicalPath ?? canonicalKey(resolved.path);
+    const cached = parsedCache.get(canon);
+    if (cached) {
+      return cached;
+    }
+
+    setOwn(sourcesByFile, resolved.path, resolved.source);
+    displayPathByCanonical.set(canon, resolved.path);
+
+    let modProgram: Program;
+    const extCached = parseCache?.get(canon);
+    if (extCached && extCached.source === resolved.source) {
+      modProgram = extCached.program;
+      diagnostics.push(...extCached.diagnostics);
+    } else {
+      const modLexed = tokenize(resolved.source, resolved.path);
+      diagnostics.push(...modLexed.diagnostics);
+
+      const modParsed = parse(modLexed.tokens, resolved.source, resolved.path);
+      diagnostics.push(...modParsed.diagnostics);
+      modProgram = modParsed.program;
+
+      if (parseCache) {
+        parseCache.set(canon, {
+          source: resolved.source,
+          program: modProgram,
+          diagnostics: [...modLexed.diagnostics, ...modParsed.diagnostics],
+        });
+      }
+    }
+
+    const mod: ParsedModule = {
+      path: resolved.path,
+      canonicalPath: canon,
+      source: resolved.source,
+      program: modProgram,
+    };
+    parsedCache.set(canon, mod);
+    return mod;
+  };
 
   const loadAndParseModule = (
     fromFile: string,
@@ -217,7 +302,7 @@ export function compileKanon(
       return null;
     }
 
-    let resolved;
+    let resolved: ResolvedModule;
     try {
       resolved = resolver.resolve(fromFile, specifier);
     } catch (err) {
@@ -234,29 +319,41 @@ export function compileKanon(
       return null;
     }
 
-    const canon = resolved.canonicalPath ?? canonicalKey(resolved.path);
-    const cached = parsedCache.get(canon);
-    if (cached) {
-      return cached;
+    return registerResolvedModule(resolved);
+  };
+
+  const loadAndParseGlobModules = (
+    fromFile: string,
+    pattern: string,
+    span: Span,
+  ): ParsedModule[] => {
+    if (!resolver || !resolver.resolveGlob) {
+      diagnostics.push({
+        code: "ModuleResolveError",
+        severity: "error",
+        message: `Cannot resolve glob import '${pattern}' because the configured ModuleResolver does not support glob resolution.`,
+        span,
+        hint: "Use a resolver implementing `resolveGlob` (e.g. createFsModuleResolver or InMemoryModuleResolver).",
+      });
+      return [];
     }
 
-    setOwn(sourcesByFile, resolved.path, resolved.source);
-    displayPathByCanonical.set(canon, resolved.path);
-
-    const modLexed = tokenize(resolved.source, resolved.path);
-    diagnostics.push(...modLexed.diagnostics);
-
-    const modParsed = parse(modLexed.tokens, resolved.source, resolved.path);
-    diagnostics.push(...modParsed.diagnostics);
-
-    const mod: ParsedModule = {
-      path: resolved.path,
-      canonicalPath: canon,
-      source: resolved.source,
-      program: modParsed.program,
-    };
-    parsedCache.set(canon, mod);
-    return mod;
+    try {
+      const resolvedList = resolver.resolveGlob(fromFile, pattern);
+      return resolvedList.map(registerResolvedModule);
+    } catch (err) {
+      const msg =
+        err instanceof ModuleResolutionError || err instanceof Error
+          ? err.message
+          : String(err);
+      diagnostics.push({
+        code: "ModuleResolveError",
+        severity: "error",
+        message: msg,
+        span,
+      });
+      return [];
+    }
   };
 
   // Step A: Iteratively resolve `continues` chain (no recursion depth limit for 160+ episodes)
@@ -365,14 +462,45 @@ export function compileKanon(
   const mergedDecls: Declaration[] = [];
   const mergedScenes: SceneDecl[] = [];
   const ephemeralDeclIndexByName = new Map<string, number>();
+  const mergeEphemeralLocations = (prev: LocationDecl, next: LocationDecl): LocationDecl => {
+    const dedupIdents = (a: LocationDecl["adjacent"], b: LocationDecl["adjacent"]) => {
+      const seen = new Set(a.map((x) => x.name));
+      const out = [...a];
+      for (const item of b) {
+        if (!seen.has(item.name)) {
+          seen.add(item.name);
+          out.push(item);
+        }
+      }
+      return out;
+    };
+    const mergedTravel = [...(prev.travel ?? [])];
+    for (const edge of next.travel ?? []) {
+      const idx = mergedTravel.findIndex((e) => e.target.name === edge.target.name);
+      if (idx >= 0) mergedTravel[idx] = edge;
+      else mergedTravel.push(edge);
+    }
+    return {
+      ...prev,
+      adjacent: dedupIdents(prev.adjacent, next.adjacent),
+      adjacentSpan: prev.adjacentSpan ?? next.adjacentSpan,
+      monitors: dedupIdents(prev.monitors, next.monitors),
+      monitorsSpan: prev.monitorsSpan ?? next.monitorsSpan,
+      ...(mergedTravel.length > 0
+        ? { travel: mergedTravel, travelSpan: prev.travelSpan ?? next.travelSpan }
+        : {}),
+    };
+  };
+
   const pushMergedDecl = (d: Declaration): void => {
-    if (d.kind === "LocationDecl" && d.isEphemeral) {
+    if (d.kind === "LocationDecl" && d.isEphemeral && !d.isExtension && !d.isDeclare) {
       const prevIdx = ephemeralDeclIndexByName.get(d.id.name);
       if (prevIdx !== undefined) {
         const prev = mergedDecls[prevIdx]!;
         if (prev.kind === "LocationDecl" && prev.isEphemeral && prev.span.file !== d.span.file) {
-          // Deduplicate ephemeral locations declared with the same name across different episodes
-          mergedDecls[prevIdx] = d;
+          // Merge ephemeral locations declared with the same name across different episodes
+          // so earlier adjacent/monitors/travel edges are preserved.
+          mergedDecls[prevIdx] = mergeEphemeralLocations(prev, d);
           return;
         }
       } else {
@@ -403,15 +531,12 @@ export function compileKanon(
   };
   let targetStartSceneIndex = 0;
 
-  const visitImport = (
-    fromMod: ParsedModule,
+  const visitLoadedModule = (
+    mod: ParsedModule,
     importDecl: ImportDecl,
     importStack: string[],
     epStartSceneIdx: number,
   ): void => {
-    const mod = loadAndParseModule(fromMod.path, importDecl.path, importDecl.pathSpan);
-    if (!mod) return;
-
     const cycleIdx = importStack.indexOf(mod.canonicalPath);
     if (cycleIdx !== -1) {
       const cycleNames = [...importStack.slice(cycleIdx), mod.canonicalPath].map(
@@ -477,6 +602,25 @@ export function compileKanon(
     }
   };
 
+  const visitImport = (
+    fromMod: ParsedModule,
+    importDecl: ImportDecl,
+    importStack: string[],
+    epStartSceneIdx: number,
+  ): void => {
+    if (isGlobOrDirSpecifier(importDecl.path)) {
+      const mods = loadAndParseGlobModules(fromMod.path, importDecl.path, importDecl.pathSpan);
+      for (const mod of mods) {
+        visitLoadedModule(mod, importDecl, importStack, epStartSceneIdx);
+      }
+      return;
+    }
+
+    const mod = loadAndParseModule(fromMod.path, importDecl.path, importDecl.pathSpan);
+    if (!mod) return;
+    visitLoadedModule(mod, importDecl, importStack, epStartSceneIdx);
+  };
+
   for (let i = 0; i < continuesChain.length; i++) {
     const ep = continuesChain[i]!;
     const epStartSceneIdx = mergedScenes.length;
@@ -517,6 +661,8 @@ export function compileKanon(
   const checkedRes = check(mergedProgram, {
     ...(options?.explicit !== undefined ? { explicit: options.explicit } : {}),
     ...(options?.strict !== undefined ? { strict: options.strict } : {}),
+    targetStartSceneIndex,
+    targetFile: file,
   });
   const checkMsMulti = Date.now() - checkStartMulti;
   diagnostics.push(...checkedRes.diagnostics);
@@ -564,6 +710,7 @@ export function compileKanon(
     ...(loadedCheckpoint !== undefined ? { initialState: loadedCheckpoint } : {}),
     ...(options?.auditScope !== undefined ? { auditScope: options.auditScope } : {}),
     ...(options?.maxAuditFacts !== undefined ? { maxAuditFacts: options.maxAuditFacts } : {}),
+    ...(options?.recordSteps !== undefined ? { recordSteps: options.recordSteps } : {}),
     sourceHash: sha256Hex(hashParts.join("\0")),
   });
   const executeMsMulti = Date.now() - execStartMulti;
@@ -597,11 +744,14 @@ export function compileKanon(
     ...(execRes.recountReports && execRes.recountReports.length > 0
       ? { recountReports: execRes.recountReports }
       : {}),
+    ...(execRes.stepTrace ? { stepTrace: execRes.stepTrace } : {}),
+    ...(execRes.sceneIntervals ? { sceneIntervals: execRes.sceneIntervals } : {}),
     sourcesByFile,
     targetStartSceneIndex,
   };
 }
 
+export * from "./version.js";
 export * from "./span.js";
 export * from "./types.js";
 export * from "./diagnostics.js";
@@ -611,12 +761,17 @@ export * from "./auditCage.js";
 export * from "./lockfile.js";
 export * from "./auditRunner.js";
 export * from "./moduleResolver.js";
+export * from "./projectConfig.js";
 export * from "./stateCheckpoint.js";
 export * from "./sourceParser.js";
 export * from "./verifySource.js";
 export * from "./fountainExport.js";
+export * from "./storyboard.js";
+export * from "./graphExport.js";
+export * from "./formatter.js";
 export * from "./lspService.js";
-export type { ExecuteOptions, RecountContradiction, RecountReport } from "./engine.js";
+export type { ExecuteOptions, RecountContradiction, RecountReport, StepTraceEntry } from "./engine.js";
+export type { SceneTimeInterval } from "./engine/clock.js";
 export { BUILTIN_LAWS, isBuiltInLaw } from "./checker.js";
 export type {
   Snapshot,

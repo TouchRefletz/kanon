@@ -59,6 +59,8 @@ export interface LocationDecl {
   kind: "LocationDecl";
   id: IdentNode;
   isEphemeral?: boolean;
+  isExtension?: boolean;
+  isDeclare?: boolean;
   adjacent: IdentNode[];
   adjacentSpan: Span | null;
   monitors: IdentNode[];
@@ -112,6 +114,8 @@ export interface FactDecl {
   kind: "FactDecl";
   id: IdentNode;
   isEvent: boolean;
+  isExtension?: boolean;
+  isDeclare?: boolean;
   truth: Expr | null;
   truthSource: string;
   description: { value: string; span: Span } | null;
@@ -160,6 +164,8 @@ export interface PredDecl {
 export interface CharacterDecl {
   kind: "CharacterDecl";
   id: IdentNode;
+  isExtension?: boolean;
+  isDeclare?: boolean;
   traits: IdentNode[];
   name: { value: string; span: Span } | null;
   bio: { value: string; span: Span } | null;
@@ -178,6 +184,8 @@ export type ItemSecretSpec =
 export interface ItemDecl {
   kind: "ItemDecl";
   id: IdentNode;
+  isExtension?: boolean;
+  isDeclare?: boolean;
   traits: IdentNode[];
   owner: IdentNode | null; // null if omitted or explicit null
   ownerIsExplicitNull: boolean;
@@ -501,7 +509,16 @@ export interface PayoffStmt {
   span: Span;
 }
 
-export type SceneStmt =
+export interface ShotAnnotationNode {
+  shotType: string;
+  target?: IdentNode;
+  angle?: string;
+  mood?: string;
+  note?: string;
+  span: Span;
+}
+
+export type SceneStmt = (
   | RequiresStmt
   | SetStmt
   | SetRelationStmt
@@ -531,7 +548,8 @@ export type SceneStmt =
   | UnmaskStmt
   | OverrideStmt
   | ActionStmt
-  | DialogueStmt;
+  | DialogueStmt
+) & { shot?: ShotAnnotationNode };
 
 export type SceneTimeline = "main" | "flashback" | "flashforward" | "recount";
 

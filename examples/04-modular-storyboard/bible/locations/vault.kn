@@ -1,0 +1,15 @@
+location Vault {
+  adjacent = [ControlRoom]
+  travel = { ControlRoom: 5m }
+}
+
+location ControlRoom {
+  adjacent = [Vault]
+  monitors = [Vault]
+  travel = { Vault: 5m }
+}
+
+world {
+  var alarm_active: Bool = false
+  var vault_opened: Bool = false
+}

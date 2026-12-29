@@ -278,6 +278,7 @@ export interface CheckedProgram {
   itemMeta: Record<string, ItemMeta>;
   itemSchemas: Record<string, ItemSchema>;
   worldSchema: Record<string, KanonType>;
+  worldVarSpans?: Record<string, Span>;
   scenes: SceneDecl[];
   initialSnapshot: Snapshot;
   exprTypes?: Map<Expr, KanonType>;
@@ -287,6 +288,8 @@ export interface CheckedProgram {
 export interface CheckOptions {
   explicit?: boolean;
   strict?: boolean;
+  targetStartSceneIndex?: number;
+  targetFile?: string;
 }
 
 export interface CheckResult {
@@ -427,6 +430,7 @@ export interface CheckerContext {
   itemMeta: Record<string, ItemMeta>;
   itemSchemas: Record<string, ItemSchema>;
   worldSchema: Record<string, KanonType>;
+  worldVarSpans: Record<string, Span>;
   laws: LawInfo[];
   lawsById: Record<string, LawInfo>;
 

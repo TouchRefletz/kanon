@@ -1,4 +1,5 @@
-import { dirname, resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   compileKanon,
@@ -7,9 +8,13 @@ import {
   getLspDefinition,
   getLspDiagnostics,
   getLspHover,
+  KANON_VERSION,
   type LspPosition,
+  type ModuleParseCache,
+  normalizeModulePath,
 } from "../core/compiler.js";
 import { createFsModuleResolver } from "../fs/moduleResolverFs.js";
+import { expandProjectGlobs, findProjectConfig } from "../fs/projectConfigFs.js";
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -57,11 +62,68 @@ function sendNotification(method: string, params: Record<string, unknown>): void
   sendMessage({ jsonrpc: "2.0", method, params });
 }
 
-function compileDocument(uri: string, text: string): OpenDoc {
+function compileDocument(
+  uri: string,
+  text: string,
+  parseCache?: ModuleParseCache,
+): OpenDoc {
   const filePath = uriToPath(uri);
   const cwd = filePath.startsWith("<") ? process.cwd() : dirname(filePath);
   const resolver = createFsModuleResolver(cwd);
-  const result = compileKanon(text, filePath, { resolver });
+
+  let sourceToCompile = text;
+  if (!filePath.startsWith("<")) {
+    const project = findProjectConfig(cwd);
+    const hasContinues = /^\s*continues\s+"/m.test(text);
+    const hasScenes = /^\s*(?:flashback\s+|flashforward\s+|recount\s+)?scene\s+"/m.test(text);
+    if (project?.config.bible && project.config.bible.length > 0 && !hasContinues && !hasScenes) {
+      const bibleFiles = expandProjectGlobs(project.rootDir, project.config.bible);
+      const selfNorm = normalizeModulePath(resolve(filePath));
+      const alreadyImported = new Set<string>();
+      for (const m of text.matchAll(/^\s*import\s+"([^"]+)"/gm)) {
+        if (m[1]) alreadyImported.add(normalizeModulePath(resolve(cwd, m[1])));
+      }
+      const virtualImports: string[] = [];
+      for (const bf of bibleFiles) {
+        const bfNorm = normalizeModulePath(resolve(bf));
+        if (bfNorm === selfNorm || alreadyImported.has(bfNorm)) continue;
+        // Skip files that import the open file (or a glob covering it) to avoid synthetic cycles
+        let bfText = "";
+        try {
+          bfText = readFileSync(bf, "utf8");
+        } catch {
+          continue;
+        }
+        const bfDir = dirname(resolve(bf));
+        let importsSelf = false;
+        for (const m of bfText.matchAll(/^\s*import\s+"([^"]+)"/gm)) {
+          if (!m[1]) continue;
+          const targetSpec = m[1];
+          if (targetSpec.includes("*") || targetSpec.includes("?") || targetSpec.endsWith("/")) {
+            importsSelf = true;
+            break;
+          }
+          if (normalizeModulePath(resolve(bfDir, targetSpec)) === selfNorm) {
+            importsSelf = true;
+            break;
+          }
+        }
+        if (importsSelf) continue;
+        const rel = relative(cwd, bf).replace(/\\/g, "/");
+        virtualImports.push(`import "${rel.startsWith(".") ? rel : `./${rel}`}"`);
+      }
+      if (virtualImports.length > 0) {
+        // Append virtual imports at EOF so all line/column spans in the open file stay exact
+        sourceToCompile = `${text}\n\n${virtualImports.join("\n")}\n`;
+      }
+    }
+  }
+
+  const result = compileKanon(sourceToCompile, filePath, {
+    resolver,
+    recordSteps: true,
+    ...(parseCache ? { parseCache } : {}),
+  });
   return { uri, filePath, text, result };
 }
 
@@ -90,8 +152,9 @@ function publishDiagnosticsFor(doc: OpenDoc): void {
   });
 }
 
-export function startLspServer(version = "0.8.0"): Promise<number> {
+export function startLspServer(version = KANON_VERSION): Promise<number> {
   const openDocs = new Map<string, OpenDoc>();
+  const parseCache: ModuleParseCache = new Map();
   let shutdownRequested = false;
   let buffer: Buffer = Buffer.alloc(0);
 
@@ -145,7 +208,7 @@ export function startLspServer(version = "0.8.0"): Promise<number> {
         case "textDocument/didOpen": {
           const td = params.textDocument as { uri?: string; text?: string } | undefined;
           if (!td?.uri || typeof td.text !== "string") return;
-          const doc = compileDocument(td.uri, td.text);
+          const doc = compileDocument(td.uri, td.text, parseCache);
           openDocs.set(td.uri, doc);
           publishDiagnosticsFor(doc);
           return;
@@ -155,7 +218,7 @@ export function startLspServer(version = "0.8.0"): Promise<number> {
           const changes = params.contentChanges as { text?: string }[] | undefined;
           const lastChange = changes && changes.length > 0 ? changes[changes.length - 1] : undefined;
           if (!td?.uri || typeof lastChange?.text !== "string") return;
-          const doc = compileDocument(td.uri, lastChange.text);
+          const doc = compileDocument(td.uri, lastChange.text, parseCache);
           openDocs.set(td.uri, doc);
           publishDiagnosticsFor(doc);
           return;
@@ -166,7 +229,7 @@ export function startLspServer(version = "0.8.0"): Promise<number> {
           const existing = openDocs.get(td.uri);
           if (!existing) return;
           const nextText = typeof params.text === "string" ? params.text : existing.text;
-          const doc = compileDocument(td.uri, nextText);
+          const doc = compileDocument(td.uri, nextText, parseCache);
           openDocs.set(td.uri, doc);
           publishDiagnosticsFor(doc);
           return;

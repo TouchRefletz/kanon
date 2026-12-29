@@ -1,0 +1,9 @@
+// Forward declarations (C-style header stubs)
+// Superseded automatically when full definitions are linked.
+
+declare location Vault
+declare location ControlRoom
+declare fact VaultCode
+declare character Elena
+declare character Marcus
+declare item Ledger

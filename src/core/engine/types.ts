@@ -18,6 +18,7 @@ import type {
   InlineOverrideNode,
   OverrideStmt,
   SceneDecl,
+  SceneStmt,
 } from "../ast.js";
 import type { CharacterMeta, CheckedProgram, Snapshot } from "../checker.js";
 import type { Diagnostic, DiagnosticCode } from "../diagnostics.js";
@@ -28,6 +29,17 @@ import type {
   SerializedSeriesObligation,
 } from "../stateCheckpoint.js";
 import type { EpistemicState, RuntimeValue } from "../types.js";
+import type { SceneTimeInterval } from "./clock.js";
+
+export interface StepTraceEntry {
+  sceneName: string;
+  sceneIndex: number;
+  stmtIndex: number;
+  stmtKind: SceneStmt["kind"];
+  span: Span;
+  snapshotBefore: Snapshot;
+  snapshotAfter: Snapshot;
+}
 
 export interface RecountContradiction {
   path: string;
@@ -48,6 +60,8 @@ export interface ExecutionResult {
   diagnostics: Diagnostic[];
   finalState: KanonStateCheckpoint;
   recountReports?: RecountReport[];
+  stepTrace?: StepTraceEntry[];
+  sceneIntervals?: Record<string, SceneTimeInterval>;
 }
 
 export interface ExecuteOptions {
@@ -69,6 +83,8 @@ export interface ExecuteOptions {
   maxAuditFacts?: number;
   /** Source content hash embedded in finalState checkpoint (computed if omitted). */
   sourceHash?: string;
+  /** When true, captures cloned before/after snapshots for every statement in target scenes. */
+  recordSteps?: boolean;
 }
 
 export class EvalRuntimeError extends Error {

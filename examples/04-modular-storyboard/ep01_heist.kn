@@ -1,0 +1,28 @@
+import "bible/headers.knh"
+import "bible/locations/*.kn"
+import "bible/characters/*.kn"
+import "bible/facts/*.kn"
+
+scene "Control_Room_Prep" at_time "23:40" duration 10m {
+  setup LooseGrate "Service tunnel grate is unlocked." involving [ServiceTunnel]
+  @shot close_up on Elena angle "low" mood "tense" note "Monitor glow on visor"
+  assume Elena as NightCourier
+  @shot medium on NightCourier
+  action NightCourier: "Studies the vault feed and checks her cipher note."
+  @shot split_screen on NightCourier
+  dialogue NightCourier through "encrypted radio": "Entering the vault corridor in five."
+}
+
+scene "Vault_Handoff" after "Control_Room_Prep" + 5m duration 10m {
+  @shot wide on Vault
+  move Elena to Vault
+  set world.vault_opened = true by NightCourier
+  @shot insert on Ledger note "Gloved hands take the ledger"
+  transfer Ledger to Elena
+  payoff LooseGrate
+  @shot over_the_shoulder on Marcus
+  dialogue Marcus: "Who gave you the cipher?"
+  @shot reveal on Elena
+  unmask Elena
+  dialogue Elena: "You left the grate unlatched."
+}

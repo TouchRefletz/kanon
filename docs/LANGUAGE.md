@@ -52,12 +52,15 @@ The compiled output feeds three downstream tools without re-parsing prose:
 ### Modules & Continuity
 
 ```kanon
+import "bible/headers.knh"       // optional forward declarations (`declare ...`)
 import "bible/world.kn"
-import "bible/characters.kn"
-continues "ep01.kn"            // or continues "checkpoints/ep01.kanon-state.json"
+import "bible/characters/*.kn"   // glob & directory imports ("bible/facts/")
+continues "ep01.kn"              // or continues "checkpoints/ep01.kanon-state.json"
 ```
 
-- `import` pulls declarations from shared bible modules (cannot contain scenes). Cycle-safe.
+- `import` pulls declarations from shared bible modules (cannot contain scenes). Supports single files, globs (`*`, `**`, `?`), and trailing-slash directory imports (`"bible/characters/"`). Cycle-safe.
+- `declare` defines C-style forward stubs (`.knh` headers) for `location`, `fact`, `character`, and `item`. Stubs are deduplicated and automatically superseded when a full definition is linked.
+- `extend` splits a single `location`, `fact`, `character`, or `item` across multiple files (e.g. `extend character Elena { state { knowledge = { VaultCode: Knows } } }`).
 - `continues` inherits the compiled end state of a previous episode `.kn` file or a `kanon.state.v1` checkpoint. At most one `continues` per file.
 
 ### Locations
@@ -229,6 +232,15 @@ recount scene "Witness_Version" by Marcus {
 ```
 
 `@source L<start>-L<end>` (or `@source L<line>`) links a scene to exact 1-based line numbers in a `.md` or `.fountain` source file for `kanon verify-source`.
+
+### Optional `@shot` Storyboard Annotations (v0.10.0+)
+
+```kanon
+@shot close_up on Elena angle "low" mood "tense" note "Monitor glow on visor"
+action Elena: "Checks the rotating cipher."
+```
+
+`@shot <shotType> [on <Target>] [angle "..."] [mood "..."] [note "..."]` attaches deterministic visual direction metadata to any scene statement for `kanon storyboard`. Target existence is type-checked (`Character`, `Persona`, `Item`, or `Location`), without changing continuity semantics.
 
 ---
 

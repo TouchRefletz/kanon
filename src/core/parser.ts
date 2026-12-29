@@ -61,6 +61,7 @@ import type {
   SetRelationStmt,
   SetStmt,
   SetupStmt,
+  ShotAnnotationNode,
   SourceAnchorNode,
   TraitDecl,
   TransferResourceStmt,
@@ -294,6 +295,15 @@ export function parse(
     (peek().kind === "Ident" && peek().lexeme === "ephemeral" && peek(1).kind === "KwLocation") ||
     (peek().kind === "Ident" && peek().lexeme === "recount" && peek(1).kind === "KwScene") ||
     (peek().kind === "Ident" &&
+      (peek().lexeme === "extend" || peek().lexeme === "declare") &&
+      (peek(1).kind === "KwLocation" ||
+        peek(1).kind === "KwFact" ||
+        peek(1).kind === "KwCharacter" ||
+        peek(1).kind === "KwItem" ||
+        (peek(1).kind === "Ident" &&
+          ((peek(1).lexeme === "event" && peek(2).kind === "KwFact") ||
+            (peek(1).lexeme === "ephemeral" && peek(2).kind === "KwLocation"))))) ||
+    (peek().kind === "Ident" &&
       (peek().lexeme === "relation" ||
         peek().lexeme === "faction" ||
         peek().lexeme === "resource") &&
@@ -302,6 +312,7 @@ export function parse(
 
   const isSceneStmtStart = (tok: Token): boolean =>
     isSceneStmtKeyword(tok.kind) ||
+    tok.kind === "At" ||
     (tok.kind === "Ident" &&
       (tok.lexeme === "join" ||
         tok.lexeme === "leave" ||
@@ -1199,10 +1210,23 @@ export function parse(
   const parseFactDecl = (
     isEvent = false,
     prefixSpan?: Token["span"],
+    options?: { allowEmptyBody?: boolean },
   ): FactDecl | null => {
     const kw = advance();
     const id = expectIdent("fact");
     if (!id) return null;
+    if (options?.allowEmptyBody && !check("LBrace")) {
+      return {
+        kind: "FactDecl",
+        id,
+        isEvent,
+        truth: null,
+        truthSource: "",
+        description: null,
+        isPublic: null,
+        span: mergeSpans(prefixSpan ?? kw.span, id.span),
+      };
+    }
     if (!expect("LBrace", `Expected '{' after fact '${id.name}'.`)) return null;
 
     let truth: FactDecl["truth"] = null;
@@ -1768,12 +1792,31 @@ export function parse(
     };
   };
 
-  const parseCharacterDecl = (): CharacterDecl | null => {
+  const parseCharacterDecl = (options?: {
+    allowEmptyBody?: boolean;
+    prefixSpan?: Token["span"];
+  }): CharacterDecl | null => {
     const kw = advance();
     const id = expectIdent("character");
     if (!id) return null;
     const traits = parseTraitList();
     if (!traits) return null;
+    const headerEnd = traits.length > 0 ? traits[traits.length - 1]!.span : id.span;
+    if (options?.allowEmptyBody && !check("LBrace")) {
+      return {
+        kind: "CharacterDecl",
+        id,
+        traits,
+        name: null,
+        bio: null,
+        arc: null,
+        goal: null,
+        constFields: [],
+        constOverrides: [],
+        state: null,
+        span: mergeSpans(options.prefixSpan ?? kw.span, headerEnd),
+      };
+    }
     if (!expect("LBrace", `Expected '{' after character '${id.name}'.`)) return null;
 
     let name: CharacterDecl["name"] = null;
@@ -2355,7 +2398,87 @@ export function parse(
     };
   };
 
+  const parseShotAnnotation = (): ShotAnnotationNode | null => {
+    const atTok = advance(); // '@'
+    const shotKw = peek();
+    if (shotKw.kind !== "Ident" || shotKw.lexeme !== "shot") {
+      error(shotKw, `Expected 'shot' after '@', got '${shotKw.lexeme || "EOF"}'.`);
+      return null;
+    }
+    advance(); // 'shot'
+    const typeTok = expectIdent("shot type after '@shot'");
+    if (!typeTok) return null;
+
+    let target: IdentNode | undefined;
+    let angle: string | undefined;
+    let mood: string | undefined;
+    let note: string | undefined;
+    let endSpan = typeTok.span;
+
+    while (peek().kind === "Ident") {
+      const mod = peek().lexeme;
+      if (mod === "on") {
+        advance();
+        const t = expectIdent("target after '@shot ... on'");
+        if (!t) break;
+        target = t;
+        endSpan = t.span;
+      } else if (mod === "angle") {
+        advance();
+        const s = expect("String", "Expected string literal after 'angle'.");
+        if (!s) break;
+        angle = s.lexeme;
+        endSpan = s.span;
+      } else if (mod === "mood") {
+        advance();
+        const s = expect("String", "Expected string literal after 'mood'.");
+        if (!s) break;
+        mood = s.lexeme;
+        endSpan = s.span;
+      } else if (mod === "note") {
+        advance();
+        const s = expect("String", "Expected string literal after 'note'.");
+        if (!s) break;
+        note = s.lexeme;
+        endSpan = s.span;
+      } else {
+        break;
+      }
+    }
+
+    return {
+      shotType: typeTok.name,
+      ...(target ? { target } : {}),
+      ...(angle !== undefined ? { angle } : {}),
+      ...(mood !== undefined ? { mood } : {}),
+      ...(note !== undefined ? { note } : {}),
+      span: mergeSpans(atTok.span, endSpan),
+    };
+  };
+
   const parseSceneStmt = (): SceneStmt | null => {
+    let shot: ShotAnnotationNode | undefined;
+    if (peek().kind === "At" && peek(1).kind === "Ident" && peek(1).lexeme === "shot") {
+      const parsedShot = parseShotAnnotation();
+      if (!parsedShot) return null;
+      shot = parsedShot;
+      if (isAtEnd() || check("RBrace") || isTopLevelStart()) {
+        error(
+          peek(),
+          "Expected a scene statement after '@shot' annotation.",
+          "Place '@shot ...' immediately before 'action', 'dialogue', 'move', 'transfer', etc.",
+        );
+        return null;
+      }
+    }
+    const inner = parseSceneStmtInner();
+    if (inner && shot) {
+      inner.shot = shot;
+    }
+    return inner;
+  };
+
+  const parseSceneStmtInner = (): SceneStmt | null => {
     const tok = peek();
     switch (tok.kind) {
       case "KwRequires": {
@@ -3741,10 +3864,79 @@ export function parse(
           decl = parseResourceDecl();
           break;
         }
+        if (tok.lexeme === "extend" || tok.lexeme === "declare") {
+          const isExtension = tok.lexeme === "extend";
+          const isDeclare = tok.lexeme === "declare";
+          const modTok = advance();
+          const next = peek();
+          if (next.kind === "KwLocation") {
+            const d = parseLocationDecl(false, modTok.span);
+            if (d) {
+              if (isExtension) d.isExtension = true;
+              if (isDeclare) d.isDeclare = true;
+            }
+            decl = d;
+            break;
+          }
+          if (next.kind === "Ident" && next.lexeme === "ephemeral" && peek(1).kind === "KwLocation") {
+            advance();
+            const d = parseLocationDecl(true, modTok.span);
+            if (d) {
+              if (isExtension) d.isExtension = true;
+              if (isDeclare) d.isDeclare = true;
+            }
+            decl = d;
+            break;
+          }
+          if (next.kind === "KwFact") {
+            const d = parseFactDecl(false, modTok.span, { allowEmptyBody: isDeclare });
+            if (d) {
+              if (isExtension) d.isExtension = true;
+              if (isDeclare) d.isDeclare = true;
+            }
+            decl = d;
+            break;
+          }
+          if (next.kind === "Ident" && next.lexeme === "event" && peek(1).kind === "KwFact") {
+            advance();
+            const d = parseFactDecl(true, modTok.span, { allowEmptyBody: isDeclare });
+            if (d) {
+              if (isExtension) d.isExtension = true;
+              if (isDeclare) d.isDeclare = true;
+            }
+            decl = d;
+            break;
+          }
+          if (next.kind === "KwCharacter") {
+            const d = parseCharacterDecl({ allowEmptyBody: isDeclare, prefixSpan: modTok.span });
+            if (d) {
+              if (isExtension) d.isExtension = true;
+              if (isDeclare) d.isDeclare = true;
+            }
+            decl = d;
+            break;
+          }
+          if (next.kind === "KwItem") {
+            const d = parseItemDecl();
+            if (d) {
+              d.span = mergeSpans(modTok.span, d.span);
+              if (isExtension) d.isExtension = true;
+              if (isDeclare) d.isDeclare = true;
+            }
+            decl = d;
+            break;
+          }
+          error(
+            next,
+            `Expected 'location', 'fact', 'character', or 'item' after '${modTok.lexeme}'.`,
+          );
+          synchronizeTopLevel();
+          continue;
+        }
         error(
           tok,
           `Unexpected top-level token '${tok.lexeme || "EOF"}'.`,
-          "Valid declarations: 'import', 'continues', 'location', 'ephemeral location', 'relation', 'faction', 'resource', 'fact', 'event fact', 'persona', 'trait', 'pred', 'character', 'item', 'world', 'law', 'axiom', 'scene', 'flashback scene', 'flashforward scene', 'recount scene'.",
+          "Valid declarations: 'import', 'continues', 'declare', 'extend', 'location', 'ephemeral location', 'relation', 'faction', 'resource', 'fact', 'event fact', 'persona', 'trait', 'pred', 'character', 'item', 'world', 'law', 'axiom', 'scene', 'flashback scene', 'flashforward scene', 'recount scene'.",
         );
         advance();
         synchronizeTopLevel();

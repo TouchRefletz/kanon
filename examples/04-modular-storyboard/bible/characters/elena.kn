@@ -1,0 +1,31 @@
+character Elena {
+  name = "Elena Vance"
+  bio = "Archivist turned infiltrator."
+  goal = "Extract the ledger before midnight."
+  state {
+    alive = true
+    location = ControlRoom
+  }
+}
+
+character Marcus {
+  name = "Marcus Hale"
+  bio = "Night-shift security lead."
+  goal = "Keep the vault sealed."
+  state {
+    alive = true
+    location = Vault
+  }
+}
+
+item Ledger {
+  name = "Foundation Ledger"
+  owner = Marcus
+  secret = false
+}
+
+persona NightCourier of Elena {
+  name = "Night Courier"
+  bio = "Anonymous hood and modulated voice."
+  secret = ElenaIsCourier
+}

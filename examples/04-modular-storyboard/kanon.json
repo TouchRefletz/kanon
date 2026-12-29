@@ -1,0 +1,6 @@
+{
+  "name": "vault-heist-modular",
+  "bible": ["bible/**/*.kn", "bible/**/*.knh"],
+  "episodes": ["ep01_heist.kn"],
+  "strict": true
+}

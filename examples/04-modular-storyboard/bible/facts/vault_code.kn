@@ -1,0 +1,10 @@
+fact VaultCode {
+  truth = true
+  description = "The rotating six-digit vault cipher."
+  keywords = ["code", "cipher", "vault"]
+}
+
+fact ElenaIsCourier {
+  truth = true
+  description = "Elena Vance is secretly the Night Courier."
+}

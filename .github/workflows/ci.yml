@@ -42,3 +42,7 @@ jobs:
           node dist/cli.js check examples/03-chronicle-loop/clockwork_loop.kn --strict
           node dist/cli.js export examples/01-glass-observatory/observatory.kn --format fountain >/dev/null
           node dist/cli.js audit examples/01-glass-observatory/observatory.kn --dry-run >/dev/null
+          node dist/cli.js check examples/04-modular-storyboard/ep01_heist.kn --strict
+          node dist/cli.js storyboard examples/04-modular-storyboard/ep01_heist.kn --format html >/dev/null
+          node dist/cli.js graph examples/04-modular-storyboard/ep01_heist.kn --kind all --format mermaid >/dev/null
+          node dist/cli.js fmt examples/04-modular-storyboard --check

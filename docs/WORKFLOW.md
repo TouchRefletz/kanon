@@ -168,7 +168,38 @@ See [`editors/vscode/README.md`](../editors/vscode/README.md) for VS Code and Ne
 
 ---
 
-## 6. Recommended CI / Episode Loop
+## 6. Project Manifest, Storyboard, Graphs & Formatter (v0.10.0+)
+
+Place an optional `kanon.json` at the project root so `kanon check` inherits defaults and `kanon lsp` resolves standalone bible files:
+
+```json
+{
+  "name": "vault-heist",
+  "bible": ["bible/**/*.kn", "bible/**/*.knh"],
+  "episodes": ["episodes/*.kn"],
+  "strict": true
+}
+```
+
+```bash
+# Deterministic storyboard (0 tokens) with SVG top-down blocking diagrams
+node dist/cli.js storyboard episodes/ep01.kn --format html --out storyboard.html
+node dist/cli.js storyboard episodes/ep01.kn --format md --out storyboard.md
+node dist/cli.js storyboard episodes/ep01.kn --format json --out storyboard.json
+
+# Story graphs: timeline, locations, knowledge/beliefs, setups/payoffs
+node dist/cli.js graph episodes/ep01.kn --kind all --format mermaid --out graphs.md
+node dist/cli.js graph episodes/ep01.kn --kind locations --format dot --out map.dot
+node dist/cli.js graph episodes/ep01.kn --kind knowledge --format json
+
+# Comment-preserving canonical formatter
+node dist/cli.js fmt episodes/ --check
+node dist/cli.js fmt episodes/ --write
+```
+
+---
+
+## 7. Recommended CI / Episode Loop
 
 1. `kanon check <ep.kn> --strict` — fix all hard errors and unexpected warnings.
 2. `kanon verify-source <ep.kn> --source <src> --deterministic-only` — confirm dialogues, speakers, and anchors align.

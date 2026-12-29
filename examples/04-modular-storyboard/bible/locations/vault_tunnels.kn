@@ -1,0 +1,10 @@
+// Extends Vault from another module without modifying vault.kn
+location ServiceTunnel {
+  adjacent = [Vault]
+  travel = { Vault: 8m }
+}
+
+extend location Vault {
+  adjacent = [ServiceTunnel]
+  travel = { ServiceTunnel: 8m }
+}

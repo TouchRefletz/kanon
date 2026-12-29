@@ -100,6 +100,7 @@ import {
   type SceneDialogueRecord,
   type SceneOverrideEntry,
   type SceneTimelineEvent,
+  type StepTraceEntry,
   type StmtExecContext,
   type TraceContext,
   type VacuityTracker,
@@ -113,6 +114,7 @@ export {
   type ExecutionResult,
   type RecountContradiction,
   type RecountReport,
+  type StepTraceEntry,
   type TraceContext,
   type VacuityTracker,
 } from "./types.js";
@@ -733,6 +735,8 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
   const postSceneSnapshots = new Map<string, Snapshot>();
   const concurrentGroups = new Map<string, string[]>();
   const sceneIntervals = new Map<string, SceneTimeInterval>();
+  const recordSteps = Boolean(options?.recordSteps);
+  const stepTrace: StepTraceEntry[] = [];
   const lastTimedLocation = new Map<string, { loc: string; endMin: number; sceneName: string }>();
   let prevTimedInterval: SceneTimeInterval | null = null;
   const sceneOverridesByScene: Map<string, SceneOverrideEntry>[] = [];
@@ -1672,7 +1676,10 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         relationHistory,
         recordRelationChange,
       };
-      for (const stmt of scene.statements) {
+      for (let stmtIdx = 0; stmtIdx < scene.statements.length; stmtIdx++) {
+        const stmt = scene.statements[stmtIdx]!;
+        const snapBeforeStmt =
+          recordSteps && isTargetScene ? cloneSnapshot(currSnap, scene.name) : null;
         switch (stmt.kind) {
           case "LearnStmt":
             executeLearnStmt(stmtCtx, stmt);
@@ -1695,6 +1702,17 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           default:
             executeCoreStmt(stmtCtx, stmt);
             break;
+        }
+        if (snapBeforeStmt !== null) {
+          stepTrace.push({
+            sceneName: scene.name,
+            sceneIndex: sceneIdx,
+            stmtIndex: stmtIdx,
+            stmtKind: stmt.kind,
+            span: stmt.span,
+            snapshotBefore: snapBeforeStmt,
+            snapshotAfter: cloneSnapshot(currSnap, scene.name),
+          });
         }
       }
 
@@ -2903,11 +2921,18 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     ...(ephemeralLocationList.length > 0 ? { ephemeralLocations: ephemeralLocationList } : {}),
   };
 
+  const sceneIntervalsRecord: Record<string, SceneTimeInterval> = {};
+  for (const [k, v] of sceneIntervals.entries()) {
+    setOwn(sceneIntervalsRecord, k, v);
+  }
+
   return {
     snapshots,
     auditPayload: finalizeAuditPayload(program.file, auditItems),
     diagnostics,
     finalState,
     ...(recountReports.length > 0 ? { recountReports } : {}),
+    ...(recordSteps ? { stepTrace } : {}),
+    ...(sceneIntervals.size > 0 ? { sceneIntervals: sceneIntervalsRecord } : {}),
   };
 }

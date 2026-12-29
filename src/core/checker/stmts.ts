@@ -225,6 +225,29 @@ export function validateScenes(
     }
 
     for (const stmt of scene.statements) {
+      if (stmt.shot?.target) {
+        const shotSym = symbols.get(stmt.shot.target.name);
+        if (!shotSym) {
+          diagnostics.push({
+            code: "UndefinedSymbolError",
+            severity: "error",
+            message: `Undefined target '${stmt.shot.target.name}' in '@shot' annotation.`,
+            span: stmt.shot.target.span,
+          });
+        } else if (
+          shotSym.kind !== "Character" &&
+          shotSym.kind !== "Persona" &&
+          shotSym.kind !== "Item" &&
+          shotSym.kind !== "Location"
+        ) {
+          diagnostics.push({
+            code: "TypeMismatchError",
+            severity: "error",
+            message: `'@shot ... on' expects a Character, Persona, Item, or Location, got ${shotSym.kind} '${shotSym.name}'.`,
+            span: stmt.shot.target.span,
+          });
+        }
+      }
       switch (stmt.kind) {
         case "RequiresStmt": {
           const t = inferExprType(stmt.expr, "none", emptyScope, emptyNonNull, "requires");

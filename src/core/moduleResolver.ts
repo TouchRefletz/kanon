@@ -20,7 +20,52 @@ export interface ResolvedModule {
 
 export interface ModuleResolver {
   resolve(fromFile: string, specifier: string): ResolvedModule;
+  resolveGlob?(fromFile: string, pattern: string): ResolvedModule[];
   canonicalize?(file: string): string;
+}
+
+export function isGlobOrDirSpecifier(specifier: string): boolean {
+  const s = specifier.replace(/\\/g, "/");
+  return s.includes("*") || s.includes("?") || s.endsWith("/");
+}
+
+/**
+ * Pure POSIX-style glob matcher supporting `*`, `**`, and `?`.
+ */
+export function matchGlobPattern(pattern: string, candidate: string): boolean {
+  const pat = normalizeModulePath(pattern);
+  const cand = normalizeModulePath(candidate);
+
+  let regexStr = "^";
+  let i = 0;
+  while (i < pat.length) {
+    const ch = pat[i]!;
+    if (ch === "*") {
+      if (pat[i + 1] === "*") {
+        if (pat[i + 2] === "/") {
+          regexStr += "(?:.*/)?";
+          i += 3;
+        } else {
+          regexStr += ".*";
+          i += 2;
+        }
+      } else {
+        regexStr += "[^/]*";
+        i += 1;
+      }
+    } else if (ch === "?") {
+      regexStr += "[^/]";
+      i += 1;
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      regexStr += `\\${ch}`;
+      i += 1;
+    } else {
+      regexStr += ch;
+      i += 1;
+    }
+  }
+  regexStr += "$";
+  return new RegExp(regexStr).test(cand);
 }
 
 const WINDOWS_DRIVE_RE = /^([A-Za-z]):\//;
@@ -130,5 +175,42 @@ export class InMemoryModuleResolver implements ModuleResolver {
       canonicalPath: matchedKey,
       source: entry.source,
     };
+  }
+
+  resolveGlob(fromFile: string, pattern: string): ResolvedModule[] {
+    const slashed = pattern.replace(/\\/g, "/");
+    const expanded = slashed.endsWith("/") ? `${slashed}*.kn` : slashed;
+    const relPattern = resolveRelativeModulePath(fromFile, expanded);
+    const matches: ResolvedModule[] = [];
+
+    for (const [key, entry] of this.files.entries()) {
+      const directMatch =
+        !slashed.startsWith("./") &&
+        !slashed.startsWith("../") &&
+        matchGlobPattern(normalizeModulePath(expanded), key);
+      if (matchGlobPattern(relPattern, key) || directMatch) {
+        matches.push({
+          path: entry.path,
+          canonicalPath: key,
+          source: entry.source,
+        });
+      }
+    }
+
+    matches.sort((a, b) => {
+      const ka = a.canonicalPath ?? normalizeModulePath(a.path);
+      const kb = b.canonicalPath ?? normalizeModulePath(b.path);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+
+    if (matches.length === 0) {
+      throw new ModuleResolutionError(
+        pattern,
+        fromFile,
+        `Glob pattern '${pattern}' matched no files from '${fromFile}'.`,
+      );
+    }
+
+    return matches;
   }
 }

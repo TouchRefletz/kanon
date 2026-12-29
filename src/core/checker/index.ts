@@ -1,4 +1,5 @@
 import type { Program } from "../ast.js";
+import { normalizeModulePath } from "../moduleResolver.js";
 import {
   collectSymbols,
   createCheckerContext,
@@ -22,8 +23,17 @@ export function check(program: Program, options?: CheckOptions): CheckResult {
   if (options?.explicit) {
     const code = options.strict ? "ImplicitClauseError" : "ImplicitClauseWarning";
     const severity = options.strict ? "error" : "warning";
+    const startSceneIdx = options.targetStartSceneIndex ?? 0;
+    const targetFileNorm =
+      startSceneIdx > 0 && options.targetFile
+        ? normalizeModulePath(options.targetFile)
+        : null;
+    let sceneCounter = 0;
     for (const decl of program.declarations) {
       if (decl.kind === "LawDecl" && !decl.explicitScope) {
+        if (targetFileNorm && normalizeModulePath(decl.span.file) !== targetFileNorm) {
+          continue;
+        }
         ctx.diagnostics.push({
           code,
           severity,
@@ -32,6 +42,8 @@ export function check(program: Program, options?: CheckOptions): CheckResult {
           hint: `Add 'on scene' (or 'on step' / 'on series') to '${decl.id.name}'.`,
         });
       } else if (decl.kind === "SceneDecl") {
+        const currentIdx = sceneCounter++;
+        if (currentIdx < startSceneIdx) continue;
         for (const stmt of decl.statements) {
           if (stmt.kind === "ObserveStmt") {
             if (!stmt.explicitState) {
@@ -116,6 +128,7 @@ export function check(program: Program, options?: CheckOptions): CheckResult {
       itemMeta: ctx.itemMeta,
       itemSchemas: ctx.itemSchemas,
       worldSchema: ctx.worldSchema,
+      worldVarSpans: ctx.worldVarSpans,
       scenes: ctx.sceneDecls,
       initialSnapshot,
       exprTypes: ctx.exprTypes,

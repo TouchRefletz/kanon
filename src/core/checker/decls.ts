@@ -180,6 +180,7 @@ export function createCheckerContext(program: Program): CheckerContext {
   const itemMeta: Record<string, ItemMeta> = {};
   const itemSchemas: Record<string, ItemSchema> = {};
   const worldSchema: Record<string, KanonType> = {};
+  const worldVarSpans: Record<string, Span> = {};
   const laws: LawInfo[] = [];
   const lawsById: Record<string, LawInfo> = {};
 
@@ -365,6 +366,7 @@ export function createCheckerContext(program: Program): CheckerContext {
     itemMeta,
     itemSchemas,
     worldSchema,
+    worldVarSpans,
     laws,
     lawsById,
     initialWorld,
@@ -407,8 +409,217 @@ export function collectSymbols(ctx: CheckerContext): void {
     registerSymbol,
   } = ctx;
 
+  // Pre-pass: resolve `declare` forward stubs (.knh headers) and merge `extend` partial blocks
+  // without mutating original cached AST nodes.
+  const fullByNameKind = new Map<string, Set<string>>();
+  for (const decl of program.declarations) {
+    if (
+      (decl.kind === "LocationDecl" ||
+        decl.kind === "FactDecl" ||
+        decl.kind === "CharacterDecl" ||
+        decl.kind === "ItemDecl") &&
+      !decl.isDeclare &&
+      !decl.isExtension
+    ) {
+      let set = fullByNameKind.get(decl.id.name);
+      if (!set) {
+        set = new Set();
+        fullByNameKind.set(decl.id.name, set);
+      }
+      set.add(decl.kind);
+    }
+  }
+
+  const seenDeclareKeys = new Set<string>();
+  const baseDeclsByName = new Map<string, { kind: string; index: number }>();
+  const normalizedDecls: Program["declarations"] = [];
+  const pendingExtensions: (LocationDecl | FactDecl | CharacterDecl | ItemDecl)[] = [];
+
+  const dedupIdents = (a: { name: string; span: Span }[], b: { name: string; span: Span }[]) => {
+    const seen = new Set(a.map((x) => x.name));
+    const out = [...a];
+    for (const item of b) {
+      if (!seen.has(item.name)) {
+        seen.add(item.name);
+        out.push(item);
+      }
+    }
+    return out;
+  };
 
   for (const decl of program.declarations) {
+    if (
+      decl.kind === "LocationDecl" ||
+      decl.kind === "FactDecl" ||
+      decl.kind === "CharacterDecl" ||
+      decl.kind === "ItemDecl"
+    ) {
+      if (decl.isExtension) {
+        pendingExtensions.push(decl);
+        continue;
+      }
+      if (decl.isDeclare) {
+        const sameKindFull = fullByNameKind.get(decl.id.name)?.has(decl.kind) ?? false;
+        if (sameKindFull) {
+          // Superseded by full definition in the same compilation unit
+          continue;
+        }
+        const declKey = `${decl.kind}\0${decl.id.name}`;
+        if (seenDeclareKeys.has(declKey)) {
+          // Repeated header include deduplication
+          continue;
+        }
+        seenDeclareKeys.add(declKey);
+        const cloned = { ...decl };
+        if (!baseDeclsByName.has(decl.id.name)) {
+          baseDeclsByName.set(decl.id.name, { kind: decl.kind, index: normalizedDecls.length });
+        }
+        normalizedDecls.push(cloned);
+        continue;
+      }
+      const cloned = { ...decl };
+      if (!baseDeclsByName.has(decl.id.name)) {
+        baseDeclsByName.set(decl.id.name, { kind: decl.kind, index: normalizedDecls.length });
+      }
+      normalizedDecls.push(cloned);
+      continue;
+    }
+    normalizedDecls.push(decl);
+  }
+
+  for (const ext of pendingExtensions) {
+    const baseRef = baseDeclsByName.get(ext.id.name);
+    if (!baseRef || baseRef.kind !== ext.kind) {
+      const kindLabel =
+        ext.kind === "LocationDecl"
+          ? "location"
+          : ext.kind === "FactDecl"
+            ? "fact"
+            : ext.kind === "CharacterDecl"
+              ? "character"
+              : "item";
+      diagnostics.push({
+        code: "UndefinedSymbolError",
+        severity: "error",
+        message: `Cannot extend unknown ${kindLabel} '${ext.id.name}'.`,
+        span: ext.id.span,
+        hint: `Declare '${kindLabel} ${ext.id.name}' before extending it (or import the file containing its base declaration).`,
+      });
+      continue;
+    }
+    const base = normalizedDecls[baseRef.index]!;
+    if (ext.kind === "LocationDecl" && base.kind === "LocationDecl") {
+      const mergedTravel = [...(base.travel ?? [])];
+      for (const edge of ext.travel ?? []) {
+        const idx = mergedTravel.findIndex((e) => e.target.name === edge.target.name);
+        if (idx >= 0) mergedTravel[idx] = edge;
+        else mergedTravel.push(edge);
+      }
+      normalizedDecls[baseRef.index] = {
+        ...base,
+        adjacent: dedupIdents(base.adjacent, ext.adjacent),
+        adjacentSpan: base.adjacentSpan ?? ext.adjacentSpan,
+        monitors: dedupIdents(base.monitors, ext.monitors),
+        monitorsSpan: base.monitorsSpan ?? ext.monitorsSpan,
+        ...(mergedTravel.length > 0 ? { travel: mergedTravel, travelSpan: base.travelSpan ?? ext.travelSpan } : {}),
+      };
+    } else if (ext.kind === "FactDecl" && base.kind === "FactDecl") {
+      const mergedKnown =
+        base.knownBy || ext.knownBy
+          ? {
+              targets: dedupIdents(base.knownBy?.targets ?? [], ext.knownBy?.targets ?? []),
+              span: base.knownBy?.span ?? ext.knownBy!.span,
+            }
+          : null;
+      const mergedKeywords =
+        base.keywords || ext.keywords
+          ? {
+              values: [...new Set([...(base.keywords?.values ?? []), ...(ext.keywords?.values ?? [])])],
+              span: base.keywords?.span ?? ext.keywords!.span,
+            }
+          : null;
+      normalizedDecls[baseRef.index] = {
+        ...base,
+        truth: base.truth ?? ext.truth,
+        truthSource: base.truthSource || ext.truthSource,
+        description: base.description ?? ext.description,
+        isPublic: base.isPublic ?? ext.isPublic,
+        isCommon: base.isCommon ?? ext.isCommon ?? null,
+        knownBy: mergedKnown,
+        keywords: mergedKeywords,
+      };
+    } else if (ext.kind === "CharacterDecl" && base.kind === "CharacterDecl") {
+      let mergedState = base.state;
+      if (ext.state) {
+        if (!mergedState) {
+          mergedState = {
+            builtIns: [...ext.state.builtIns],
+            knowledge: ext.state.knowledge ? [...ext.state.knowledge] : null,
+            knowledgeSpan: ext.state.knowledgeSpan,
+            beliefs: ext.state.beliefs ? [...ext.state.beliefs] : null,
+            beliefsSpan: ext.state.beliefsSpan ?? null,
+            customVars: [...ext.state.customVars],
+            span: ext.state.span,
+          };
+        } else {
+          mergedState = {
+            builtIns: [...mergedState.builtIns, ...ext.state.builtIns],
+            knowledge:
+              mergedState.knowledge || ext.state.knowledge
+                ? [...(mergedState.knowledge ?? []), ...(ext.state.knowledge ?? [])]
+                : null,
+            knowledgeSpan: mergedState.knowledgeSpan ?? ext.state.knowledgeSpan,
+            beliefs:
+              mergedState.beliefs || ext.state.beliefs
+                ? [...(mergedState.beliefs ?? []), ...(ext.state.beliefs ?? [])]
+                : null,
+            beliefsSpan: mergedState.beliefsSpan ?? ext.state.beliefsSpan ?? null,
+            customVars: [...mergedState.customVars, ...ext.state.customVars],
+            span: mergedState.span,
+          };
+        }
+      }
+      normalizedDecls[baseRef.index] = {
+        ...base,
+        traits: dedupIdents(base.traits, ext.traits),
+        name: base.name ?? ext.name,
+        bio: base.bio ?? ext.bio,
+        arc: base.arc ?? ext.arc ?? null,
+        goal: base.goal ?? ext.goal,
+        constFields: [...base.constFields, ...ext.constFields],
+        constOverrides: [...base.constOverrides, ...ext.constOverrides],
+        state: mergedState,
+      };
+    } else if (ext.kind === "ItemDecl" && base.kind === "ItemDecl") {
+      const mergedKeywords =
+        base.keywords || ext.keywords
+          ? {
+              values: [...new Set([...(base.keywords?.values ?? []), ...(ext.keywords?.values ?? [])])],
+              span: base.keywords?.span ?? ext.keywords!.span,
+            }
+          : null;
+      normalizedDecls[baseRef.index] = {
+        ...base,
+        traits: dedupIdents(base.traits, ext.traits),
+        name: base.name ?? ext.name ?? null,
+        keywords: mergedKeywords,
+        secret: base.secret ?? ext.secret,
+        owner: base.owner ?? ext.owner,
+        ownerIsExplicitNull: base.ownerIsExplicitNull || ext.ownerIsExplicitNull,
+        ownerSpan: base.ownerSpan ?? ext.ownerSpan,
+        container: base.container ?? ext.container,
+        containerIsExplicitNull: base.containerIsExplicitNull || ext.containerIsExplicitNull,
+        containerSpan: base.containerSpan ?? ext.containerSpan,
+        containerDeclared: base.containerDeclared || ext.containerDeclared,
+        location: base.location ?? ext.location,
+        locationIsExplicitNull: base.locationIsExplicitNull || ext.locationIsExplicitNull,
+        locationSpan: base.locationSpan ?? ext.locationSpan,
+        fieldOverrides: [...base.fieldOverrides, ...ext.fieldOverrides],
+      };
+    }
+  }
+
+  for (const decl of normalizedDecls) {
     switch (decl.kind) {
       case "ImportDecl":
       case "ContinuesDecl":
@@ -898,14 +1109,19 @@ export function validateDeclarations(ctx: CheckerContext): void {
   // Facts (metadata pass; derived expressions are type-checked & sorted in Pass 2.6)
   for (const decl of factDecls) {
     if (!decl.truth) {
-      diagnostics.push({
-        code: "MissingRequiredFieldError",
-        severity: "error",
-        message: `Fact '${decl.id.name}' is missing required field 'truth'.`,
-        span: decl.span,
-        hint: "Add `truth = true`, `truth = false`, or a boolean expression inside the fact block.",
-      });
-      continue;
+      if (decl.isDeclare) {
+        decl.truth = { kind: "BoolLit", value: true, span: decl.span };
+        decl.truthSource = "true";
+      } else {
+        diagnostics.push({
+          code: "MissingRequiredFieldError",
+          severity: "error",
+          message: `Fact '${decl.id.name}' is missing required field 'truth'.`,
+          span: decl.span,
+          hint: "Add `truth = true`, `truth = false`, or a boolean expression inside the fact block.",
+        });
+        continue;
+      }
     }
     const isBoolLit = decl.truth.kind === "BoolLit";
     const boolLitVal = isBoolLit ? (decl.truth as Extract<Expr, { kind: "BoolLit" }>).value : null;
@@ -1098,6 +1314,7 @@ export function validateDeclarations(ctx: CheckerContext): void {
       const checked = checkFieldDecl(v, worldSchema, "world");
       if (checked) {
         setOwn(worldSchema, v.name.name, checked.type);
+        setOwn(ctx.worldVarSpans, v.name.name, v.name.span);
         setOwn(initialWorld, v.name.name, checked.value);
       }
     }

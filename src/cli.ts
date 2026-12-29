@@ -44,10 +44,12 @@ import {
   type AuditProvider,
   type AuditRunReport,
   AuditRunner,
+  buildStoryboard,
   buildVerifySourceDecisionsRequest,
   buildVerifySourceGenerativePrompt,
   compileKanon,
   dismissAuditItem,
+  exportStoryGraph,
   exportToFountain,
   ExternalResultsAuditProvider,
   extractAllowedFacts,
@@ -55,14 +57,21 @@ import {
   finalizeAuditPayload,
   finalizeVerifySourceSummary,
   formatDiagnosticAnsi,
+  formatKanonSource,
   formatStateMarkdown,
+  formatStoryboardHtml,
+  formatStoryboardJson,
+  formatStoryboardMarkdown,
   formatVerifySourceReportText,
+  KANON_VERSION,
   LockfileError,
   parseVerifySourceGenerativeResponse,
   pruneLockfile,
   runVerifySourceLayer1,
   scoreVerifySourceDecisionsResponse,
   serializeStateCheckpoint,
+  type StoryGraphFormat,
+  type StoryGraphKind,
   VERIFY_SOURCE_PROMPT_VERSION,
 } from "./core/compiler.js";
 import { tokenize } from "./core/lexer.js";
@@ -74,10 +83,11 @@ import {
   formatForensicReportMarkdown,
 } from "./core/report.js";
 import { createFsModuleResolver } from "./fs/moduleResolverFs.js";
+import { findProjectConfig } from "./fs/projectConfigFs.js";
 import { readStateCheckpointFromDisk } from "./fs/stateFs.js";
 import { startLspServer } from "./lsp/server.js";
 
-const VERSION = "0.9.0";
+const VERSION = KANON_VERSION;
 
 const ANSI = {
   reset: "\x1b[0m",
@@ -133,6 +143,9 @@ Usage:
   kanon check <file.kn | dir> [--json] [--no-color] [--finale] [--strict] [--explicit] [--lint] [--verbose|-v] [--quiet|-q] [--from-state <path>] [--audit-scope <mode>]
   kanon state <file.kn> [--format md|json] [--out <path>] [--chars <a,b>] [--locations <x,y>] [--compact] [--from-state <path>] [--finale] [--no-color]
   kanon export <file.kn> [--format fountain] [--out <path>] [--title <text>] [--include-notes] [--from-state <path>] [--finale] [--strict] [--no-color]
+  kanon storyboard <file.kn> [--format html|md|json] [--out <path>] [--title <text>] [--scene <name>] [--from-state <path>] [--finale] [--strict] [--no-color]
+  kanon graph <file.kn> [--kind all|timeline|locations|knowledge|setups] [--format mermaid|dot|json] [--out <path>] [--from-state <path>] [--finale] [--strict] [--no-color]
+  kanon fmt <file.kn | dir> [--write] [--check]
   kanon audit <file.kn> [options]
   kanon report <dir> [--format md|json] [--json] [--out <path>] [--top <N>] [--lock-mode <mode>] [--audit-scope <mode>] [--max-facts <n>]
   kanon dismiss <file.kn> <item-id> --reason "<text>" [--lock <path>] [--lock-mode <mode>] [--from-state <path>] [--finale] [--audit-scope <mode>] [--max-facts <n>]
@@ -144,8 +157,11 @@ Usage:
 Commands:
   check    Lex, parse, type-check, and execute scenes deterministically (accepts a file or directory).
   state    Export compiled canon state as a Markdown writer dossier (default) or kanon.state.v1 JSON checkpoint.
-  export   Export compiled episode scenes deterministically to Fountain (.fountain) screenplay format (0 tokens).
-  lsp      Start the zero-dependency Kanon Language Server (JSON-RPC 2.0 over stdio).
+  export      Export compiled episode scenes deterministically to Fountain (.fountain) screenplay format (0 tokens).
+  storyboard  Generate a deterministic visual storyboard (HTML with SVG blocking diagrams, Markdown, or JSON IR).
+  graph       Export story graphs (timeline, locations, knowledge/beliefs, setups/payoffs) as Mermaid, DOT, or JSON.
+  fmt         Format .kn/.knh source files canonically while preserving comments and strings.
+  lsp         Start the zero-dependency Kanon Language Server (JSON-RPC 2.0 over stdio).
   audit    Build the semantic audit payload and run Gemini Decisions auditing (default, 0 output tokens).
            Reads GEMINI_API_KEYS (comma-separated pool) with fallback to GEMINI_API_KEY.
            Options:
@@ -540,6 +556,9 @@ async function main(): Promise<number> {
     command !== "check" &&
     command !== "state" &&
     command !== "export" &&
+    command !== "storyboard" &&
+    command !== "graph" &&
+    command !== "fmt" &&
     command !== "audit" &&
     command !== "report" &&
     command !== "dismiss" &&
@@ -550,12 +569,281 @@ async function main(): Promise<number> {
     return 1;
   }
 
+  const noColorEnv = process.env["NO_COLOR"];
+  const envNoColor = noColorEnv !== undefined && noColorEnv !== "";
+
+  if (command === "storyboard") {
+    const normRest = normalizeFlagArgs(
+      rest,
+      new Set(["--format", "--out", "--title", "--scene", "--from-state"]),
+    );
+    let format: "html" | "md" | "json" = "html";
+    let outPath: string | undefined;
+    let title: string | undefined;
+    let sceneFilter: string | undefined;
+    let fromStatePath: string | undefined;
+    let finaleFlag = false;
+    let strictFlag = false;
+    let noColorFlag = envNoColor;
+    const pos: string[] = [];
+
+    for (let i = 0; i < normRest.length; i++) {
+      const arg = normRest[i]!;
+      if (arg === "--format") {
+        const val = normRest[i + 1];
+        if (val !== "html" && val !== "md" && val !== "json") {
+          console.error("error: '--format' for 'storyboard' must be 'html', 'md', or 'json'.");
+          return 1;
+        }
+        format = val;
+        i += 1;
+      } else if (arg === "--out") {
+        outPath = normRest[i + 1];
+        if (!outPath) {
+          console.error("error: missing value for '--out'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--title") {
+        title = normRest[i + 1];
+        if (!title) {
+          console.error("error: missing value for '--title'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--scene") {
+        sceneFilter = normRest[i + 1];
+        if (!sceneFilter) {
+          console.error("error: missing value for '--scene'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--from-state") {
+        fromStatePath = normRest[i + 1];
+        if (!fromStatePath) {
+          console.error("error: missing value for '--from-state'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--finale") finaleFlag = true;
+      else if (arg === "--strict") strictFlag = true;
+      else if (arg === "--no-color") noColorFlag = true;
+      else if (arg.startsWith("-")) {
+        console.error(`error: unknown option '${arg}' for 'storyboard'. Run 'kanon --help' for usage.`);
+        return 1;
+      } else pos.push(arg);
+    }
+
+    const target = pos[0];
+    if (!target) {
+      console.error("error: usage: kanon storyboard <file.kn> [--format html|md|json] [--out <path>]");
+      return 1;
+    }
+    let source: string;
+    try {
+      source = readFileSync(target, "utf8");
+    } catch (err) {
+      console.error(`error: cannot read '${target}': ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+    const initialState = fromStatePath ? readStateCheckpointFromDisk(fromStatePath) : undefined;
+    const result = compileKanon(source, target, {
+      resolver: createFsModuleResolver(),
+      finale: finaleFlag,
+      strict: strictFlag,
+      recordSteps: true,
+      ...(initialState ? { initialState } : {}),
+    });
+    const useColor = !noColorFlag && Boolean(process.stderr.isTTY);
+    if (!result.ok) {
+      for (const diag of result.diagnostics) {
+        console.error(formatDiagnosticAnsi(diag, result.sourcesByFile, useColor));
+      }
+      return 1;
+    }
+    const board = buildStoryboard(result, {
+      ...(title ? { title } : {}),
+      ...(sceneFilter ? { scene: sceneFilter } : {}),
+    });
+    const output =
+      format === "json"
+        ? formatStoryboardJson(board)
+        : format === "md"
+          ? formatStoryboardMarkdown(board)
+          : formatStoryboardHtml(board);
+    if (outPath) {
+      mkdirSync(dirname(resolve(outPath)), { recursive: true });
+      writeFileSync(outPath, output, "utf8");
+      console.error(`Wrote storyboard (${board.totalPanels} panels) to ${outPath}`);
+    } else {
+      process.stdout.write(output);
+    }
+    return 0;
+  }
+
+  if (command === "graph") {
+    const normRest = normalizeFlagArgs(
+      rest,
+      new Set(["--kind", "--format", "--out", "--from-state"]),
+    );
+    let kind: StoryGraphKind = "all";
+    let format: StoryGraphFormat = "mermaid";
+    let outPath: string | undefined;
+    let fromStatePath: string | undefined;
+    let finaleFlag = false;
+    let strictFlag = false;
+    let noColorFlag = envNoColor;
+    const pos: string[] = [];
+
+    for (let i = 0; i < normRest.length; i++) {
+      const arg = normRest[i]!;
+      if (arg === "--kind") {
+        const val = normRest[i + 1];
+        if (val !== "all" && val !== "timeline" && val !== "locations" && val !== "knowledge" && val !== "setups") {
+          console.error("error: '--kind' for 'graph' must be 'all', 'timeline', 'locations', 'knowledge', or 'setups'.");
+          return 1;
+        }
+        kind = val;
+        i += 1;
+      } else if (arg === "--format") {
+        const val = normRest[i + 1];
+        if (val !== "mermaid" && val !== "dot" && val !== "json") {
+          console.error("error: '--format' for 'graph' must be 'mermaid', 'dot', or 'json'.");
+          return 1;
+        }
+        format = val;
+        i += 1;
+      } else if (arg === "--out") {
+        outPath = normRest[i + 1];
+        if (!outPath) {
+          console.error("error: missing value for '--out'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--from-state") {
+        fromStatePath = normRest[i + 1];
+        if (!fromStatePath) {
+          console.error("error: missing value for '--from-state'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--finale") finaleFlag = true;
+      else if (arg === "--strict") strictFlag = true;
+      else if (arg === "--no-color") noColorFlag = true;
+      else if (arg.startsWith("-")) {
+        console.error(`error: unknown option '${arg}' for 'graph'. Run 'kanon --help' for usage.`);
+        return 1;
+      } else pos.push(arg);
+    }
+
+    const target = pos[0];
+    if (!target) {
+      console.error("error: usage: kanon graph <file.kn> [--kind all|timeline|locations|knowledge|setups] [--format mermaid|dot|json]");
+      return 1;
+    }
+    let source: string;
+    try {
+      source = readFileSync(target, "utf8");
+    } catch (err) {
+      console.error(`error: cannot read '${target}': ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+    const initialState = fromStatePath ? readStateCheckpointFromDisk(fromStatePath) : undefined;
+    const result = compileKanon(source, target, {
+      resolver: createFsModuleResolver(),
+      finale: finaleFlag,
+      strict: strictFlag,
+      recordSteps: false,
+      ...(initialState ? { initialState } : {}),
+    });
+    const useColor = !noColorFlag && Boolean(process.stderr.isTTY);
+    if (!result.ok) {
+      for (const diag of result.diagnostics) {
+        console.error(formatDiagnosticAnsi(diag, result.sourcesByFile, useColor));
+      }
+      return 1;
+    }
+    const output = exportStoryGraph(result, { kind, format });
+    if (outPath) {
+      mkdirSync(dirname(resolve(outPath)), { recursive: true });
+      writeFileSync(outPath, output, "utf8");
+      console.error(`Wrote story graph (${kind}, ${format}) to ${outPath}`);
+    } else {
+      process.stdout.write(output);
+    }
+    return 0;
+  }
+
+  if (command === "fmt") {
+    let writeFlag = false;
+    let checkFlag = false;
+    const pos: string[] = [];
+    for (const arg of rest) {
+      if (arg === "--write" || arg === "-w") writeFlag = true;
+      else if (arg === "--check") checkFlag = true;
+      else if (arg.startsWith("-")) {
+        console.error(`error: unknown option '${arg}' for 'fmt'. Run 'kanon --help' for usage.`);
+        return 1;
+      } else pos.push(arg);
+    }
+    const target = pos[0];
+    if (!target) {
+      console.error("error: usage: kanon fmt <file.kn | dir> [--write] [--check]");
+      return 1;
+    }
+    if (!existsSync(target)) {
+      console.error(`error: path not found: '${target}'`);
+      return 1;
+    }
+    const files: string[] = [];
+    const st = statSync(target);
+    if (st.isDirectory()) {
+      const walk = (dir: string) => {
+        const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+          a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+        );
+        for (const entry of entries) {
+          if (entry.name === "node_modules" || entry.name === ".git" || entry.name === "dist") continue;
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) walk(full);
+          else if (entry.isFile() && /\.(kn|knh)$/i.test(entry.name)) files.push(full);
+        }
+      };
+      walk(target);
+    } else {
+      files.push(target);
+    }
+    if (!writeFlag && !checkFlag && files.length === 1 && !st.isDirectory()) {
+      const src = readFileSync(files[0]!, "utf8");
+      process.stdout.write(formatKanonSource(src));
+      return 0;
+    }
+    let changed = 0;
+    for (const f of files) {
+      const src = readFileSync(f, "utf8");
+      const formatted = formatKanonSource(src);
+      if (formatted !== src) {
+        changed += 1;
+        if (writeFlag) {
+          writeFileSync(f, formatted, "utf8");
+        } else if (checkFlag) {
+          console.error(`needs formatting: ${f}`);
+        }
+      }
+    }
+    if (checkFlag && changed > 0) {
+      console.error(`${changed} file(s) need formatting. Run 'kanon fmt ${target} --write'.`);
+      return 1;
+    }
+    if (writeFlag) {
+      console.error(`Formatted ${changed} of ${files.length} file(s).`);
+    }
+    return 0;
+  }
+
   if (command === "lsp") {
     return await startLspServer(VERSION);
   }
-
-  const noColorEnv = process.env["NO_COLOR"];
-  const envNoColor = noColorEnv !== undefined && noColorEnv !== "";
 
   if (command === "dismiss") {
     const normRest = normalizeFlagArgs(
@@ -1788,6 +2076,22 @@ async function main(): Promise<number> {
   if (!filePath) {
     console.error(`error: missing <file.kn> argument for '${command}'.`);
     return 1;
+  }
+
+  if (command === "check" && !existsSync(filePath)) {
+    // Let normal read error path handle it
+  } else if (command === "check") {
+    try {
+      const proj = findProjectConfig(filePath);
+      if (proj) {
+        if (!strictFlag && proj.config.strict) strictFlag = true;
+        if (!explicitFlag && proj.config.explicit) explicitFlag = true;
+        if (!finaleFlag && proj.config.finale) finaleFlag = true;
+      }
+    } catch (err) {
+      console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
   }
 
   // Batch directory mode for `kanon check <dir>`
