@@ -183,9 +183,15 @@ Place an optional `kanon.json` at the project root so `kanon check` inherits def
 
 ```bash
 # Deterministic storyboard (0 tokens) with SVG top-down blocking diagrams
-node dist/cli.js storyboard episodes/ep01.kn --format html --out storyboard.html
+node dist/cli.js storyboard episodes/ep01.kn --format html --active-cast --compact --out storyboard.html
 node dist/cli.js storyboard episodes/ep01.kn --format md --out storyboard.md
 node dist/cli.js storyboard episodes/ep01.kn --format json --out storyboard.json
+
+# Deterministic interactive animatic player + SRT/VTT subtitles (optional LLM/human polish via --patch)
+node dist/cli.js animatic episodes/ep01.kn --format html --active-cast --compact --out animatic.html
+node dist/cli.js animatic episodes/ep01.kn --format srt --out animatic.srt
+node dist/cli.js animatic episodes/ep01.kn --format vtt --out animatic.vtt
+node dist/cli.js animatic episodes/ep01.kn --format html --patch polish.json --out animatic_polished.html
 
 # Story graphs: timeline, locations, knowledge/beliefs, setups/payoffs
 node dist/cli.js graph episodes/ep01.kn --kind all --format mermaid --out graphs.md

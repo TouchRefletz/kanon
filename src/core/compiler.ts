@@ -767,6 +767,7 @@ export * from "./sourceParser.js";
 export * from "./verifySource.js";
 export * from "./fountainExport.js";
 export * from "./storyboard.js";
+export * from "./animatic.js";
 export * from "./graphExport.js";
 export * from "./formatter.js";
 export * from "./lspService.js";

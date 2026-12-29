@@ -39,11 +39,14 @@ import {
   writeVerifySourceCacheToDisk,
 } from "./audit/verifySourceCacheFs.js";
 import {
+  AnimaticPatchError,
+  applyAnimaticPatch,
   AUDIT_RECEIPT_JSON_SCHEMA,
   type AuditPayload,
   type AuditProvider,
   type AuditRunReport,
   AuditRunner,
+  buildAnimatic,
   buildStoryboard,
   buildVerifySourceDecisionsRequest,
   buildVerifySourceGenerativePrompt,
@@ -56,6 +59,10 @@ import {
   extractVisibleEntities,
   finalizeAuditPayload,
   finalizeVerifySourceSummary,
+  formatAnimaticHtml,
+  formatAnimaticJson,
+  formatAnimaticSrt,
+  formatAnimaticVtt,
   formatDiagnosticAnsi,
   formatKanonSource,
   formatStateMarkdown,
@@ -65,6 +72,7 @@ import {
   formatVerifySourceReportText,
   KANON_VERSION,
   LockfileError,
+  parseAnimaticPatch,
   parseVerifySourceGenerativeResponse,
   pruneLockfile,
   runVerifySourceLayer1,
@@ -144,6 +152,7 @@ Usage:
   kanon state <file.kn> [--format md|json] [--out <path>] [--chars <a,b>] [--locations <x,y>] [--compact] [--from-state <path>] [--finale] [--no-color]
   kanon export <file.kn> [--format fountain] [--out <path>] [--title <text>] [--include-notes] [--from-state <path>] [--finale] [--strict] [--no-color]
   kanon storyboard <file.kn> [--format html|md|json] [--out <path>] [--title <text>] [--scene <name>] [--active-cast] [--compact] [--from-state <path>] [--finale] [--strict] [--no-color]
+  kanon animatic <file.kn> [--format html|json|srt|vtt] [--out <path>] [--title <text>] [--scene <name>] [--wpm <n>] [--fps <n>] [--active-cast] [--compact] [--patch <patch.json>] [--from-state <path>] [--finale] [--strict] [--no-color]
   kanon graph <file.kn> [--kind all|timeline|locations|knowledge|setups] [--format mermaid|dot|json] [--out <path>] [--from-state <path>] [--finale] [--strict] [--no-color]
   kanon fmt <file.kn | dir> [--write] [--check]
   kanon audit <file.kn> [options]
@@ -159,6 +168,7 @@ Commands:
   state    Export compiled canon state as a Markdown writer dossier (default) or kanon.state.v1 JSON checkpoint.
   export      Export compiled episode scenes deterministically to Fountain (.fountain) screenplay format (0 tokens).
   storyboard  Generate a deterministic visual storyboard (HTML with SVG blocking diagrams, Markdown, or JSON IR).
+  animatic    Generate a deterministic interactive animatic (HTML5 player, JSON IR, SRT/VTT subtitles) with optional --patch polish.
   graph       Export story graphs (timeline, locations, knowledge/beliefs, setups/payoffs) as Mermaid, DOT, or JSON.
   fmt         Format .kn/.knh source files canonically while preserving comments and strings.
   lsp         Start the zero-dependency Kanon Language Server (JSON-RPC 2.0 over stdio).
@@ -557,6 +567,7 @@ async function main(): Promise<number> {
     command !== "state" &&
     command !== "export" &&
     command !== "storyboard" &&
+    command !== "animatic" &&
     command !== "graph" &&
     command !== "fmt" &&
     command !== "audit" &&
@@ -681,6 +692,142 @@ async function main(): Promise<number> {
       mkdirSync(dirname(resolve(outPath)), { recursive: true });
       writeFileSync(outPath, output, "utf8");
       console.error(`Wrote storyboard (${board.totalPanels} panels) to ${outPath}`);
+    } else {
+      process.stdout.write(output);
+    }
+    return 0;
+  }
+
+  if (command === "animatic") {
+    const normRest = normalizeFlagArgs(
+      rest,
+      new Set(["--format", "--out", "--title", "--scene", "--wpm", "--fps", "--patch", "--from-state"]),
+    );
+    let format: "html" | "json" | "srt" | "vtt" = "html";
+    let outPath: string | undefined;
+    let title: string | undefined;
+    let sceneFilter: string | undefined;
+    let wpm: number | undefined;
+    let fps: number | undefined;
+    let patchPath: string | undefined;
+    let fromStatePath: string | undefined;
+    let activeCastFlag = false;
+    let compactFlag = false;
+    let finaleFlag = false;
+    let strictFlag = false;
+    let noColorFlag = envNoColor;
+    const pos: string[] = [];
+
+    for (let i = 0; i < normRest.length; i++) {
+      const arg = normRest[i]!;
+      if (arg === "--format") {
+        const val = normRest[i + 1];
+        if (val !== "html" && val !== "json" && val !== "srt" && val !== "vtt") {
+          console.error("error: '--format' for 'animatic' must be 'html', 'json', 'srt', or 'vtt'.");
+          return 1;
+        }
+        format = val;
+        i += 1;
+      } else if (arg === "--out") {
+        outPath = normRest[i + 1];
+        if (!outPath) { console.error("error: missing value for '--out'."); return 1; }
+        i += 1;
+      } else if (arg === "--title") {
+        title = normRest[i + 1];
+        if (!title) { console.error("error: missing value for '--title'."); return 1; }
+        i += 1;
+      } else if (arg === "--scene") {
+        sceneFilter = normRest[i + 1];
+        if (!sceneFilter) { console.error("error: missing value for '--scene'."); return 1; }
+        i += 1;
+      } else if (arg === "--wpm") {
+        const n = Number(normRest[i + 1]);
+        if (!Number.isFinite(n) || n <= 0) { console.error("error: '--wpm' must be a positive number."); return 1; }
+        wpm = n;
+        i += 1;
+      } else if (arg === "--fps") {
+        const n = Number(normRest[i + 1]);
+        if (!Number.isFinite(n) || n <= 0) { console.error("error: '--fps' must be a positive number."); return 1; }
+        fps = n;
+        i += 1;
+      } else if (arg === "--patch") {
+        patchPath = normRest[i + 1];
+        if (!patchPath) { console.error("error: missing value for '--patch'."); return 1; }
+        i += 1;
+      } else if (arg === "--from-state") {
+        fromStatePath = normRest[i + 1];
+        if (!fromStatePath) { console.error("error: missing value for '--from-state'."); return 1; }
+        i += 1;
+      } else if (arg === "--active-cast") activeCastFlag = true;
+      else if (arg === "--compact") compactFlag = true;
+      else if (arg === "--finale") finaleFlag = true;
+      else if (arg === "--strict") strictFlag = true;
+      else if (arg === "--no-color") noColorFlag = true;
+      else if (arg.startsWith("-")) {
+        console.error(`error: unknown option '${arg}' for 'animatic'. Run 'kanon --help' for usage.`);
+        return 1;
+      } else pos.push(arg);
+    }
+
+    const target = pos[0];
+    if (!target) {
+      console.error("error: usage: kanon animatic <file.kn> [--format html|json|srt|vtt] [--out <path>]");
+      return 1;
+    }
+    let source: string;
+    try {
+      source = readFileSync(target, "utf8");
+    } catch (err) {
+      console.error(`error: cannot read '${target}': ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+    const initialState = fromStatePath ? readStateCheckpointFromDisk(fromStatePath) : undefined;
+    const result = compileKanon(source, target, {
+      resolver: createFsModuleResolver(),
+      finale: finaleFlag,
+      strict: strictFlag,
+      recordSteps: true,
+      ...(initialState ? { initialState } : {}),
+    });
+    const useColor = !noColorFlag && Boolean(process.stderr.isTTY);
+    if (!result.ok) {
+      for (const diag of result.diagnostics) {
+        console.error(formatDiagnosticAnsi(diag, result.sourcesByFile, useColor));
+      }
+      return 1;
+    }
+    let animatic = buildAnimatic(result, {
+      ...(title ? { title } : {}),
+      ...(sceneFilter ? { scene: sceneFilter } : {}),
+      ...(wpm !== undefined ? { wpm } : {}),
+      ...(fps !== undefined ? { fps } : {}),
+      ...(activeCastFlag ? { activeCastOnly: true } : {}),
+      ...(compactFlag ? { compactMoves: true } : {}),
+    });
+    if (patchPath) {
+      try {
+        const rawPatch = readFileSync(patchPath, "utf8");
+        animatic = applyAnimaticPatch(animatic, parseAnimaticPatch(rawPatch));
+      } catch (err) {
+        const label = err instanceof AnimaticPatchError ? "patch error" : "error";
+        console.error(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+        return 1;
+      }
+    }
+    const output =
+      format === "json"
+        ? formatAnimaticJson(animatic)
+        : format === "srt"
+          ? formatAnimaticSrt(animatic)
+          : format === "vtt"
+            ? formatAnimaticVtt(animatic)
+            : formatAnimaticHtml(animatic);
+    if (outPath) {
+      mkdirSync(dirname(resolve(outPath)), { recursive: true });
+      writeFileSync(outPath, output, "utf8");
+      console.error(
+        `Wrote animatic (${animatic.totalShots} shots, ${(animatic.totalDurationMs / 1000).toFixed(1)}s) to ${outPath}`,
+      );
     } else {
       process.stdout.write(output);
     }
