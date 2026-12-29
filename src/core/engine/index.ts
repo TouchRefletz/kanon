@@ -2866,7 +2866,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           code: "UnusedEntityLintWarning",
           severity: "warning",
           message: `World variable 'world.${wVar}' is written in scenes but never read by any 'requires', law, or derived fact.`,
-          span: cpSyntheticSpan,
+          span: getOwn(program.worldVarSpans ?? {}, wVar) ?? cpSyntheticSpan,
           hint: `Reference 'world.${wVar}' in a rule/precondition or remove it if unused.`,
         });
       }
@@ -2893,7 +2893,7 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           code: "UnusedEntityLintWarning",
           severity: "warning",
           message: `Item '${item.id}' declares narrative metadata (keywords/secret) but is never transferred, destroyed, mutated, or checked.`,
-          span: cpSyntheticSpan,
+          span: item.span ?? cpSyntheticSpan,
         });
       }
     }

@@ -10,6 +10,7 @@ import {
   formatStoryboardHtml,
   formatStoryboardJson,
   formatStoryboardMarkdown,
+  InMemoryModuleResolver,
 } from "../dist/core/compiler.js";
 import { createFsModuleResolver } from "../dist/fs/moduleResolverFs.js";
 
@@ -175,9 +176,11 @@ scene "Vault_Exchange" after "Entry" + 2m duration 8m {
     assert.match(locDot, /monitors/);
 
     const setupJson = JSON.parse(exportStoryGraph(res, { kind: "setups", format: "json" })) as {
-      graphs: { nodes: { label: string }[] }[];
+      graphs: { nodes: { label: string; group: string }[] }[];
     };
-    assert.match(setupJson.graphs[0]!.nodes[0]!.label, /PAID OFF/);
+    const setupNode = setupJson.graphs[0]!.nodes.find((n) => n.group === "resolved");
+    assert.ok(setupNode);
+    assert.match(setupNode.label, /PAID OFF/);
   });
 
   it("formats .kn source idempotently while preserving comments and strings verbatim", () => {
@@ -223,6 +226,79 @@ scene "Vault_Exchange" after "Entry" + 2m duration 8m {
       { resolver: createFsModuleResolver(), recordSteps: true, strict: true },
     );
     assert.equal(fsCompile.ok, true, JSON.stringify(fsCompile.diagnostics));
+  });
+
+  it("disambiguates repeated scene names across chained episodes in kanon graph", () => {
+    const resolver = new InMemoryModuleResolver({
+      "ep01.kn": `
+location Street
+character Hero { state { alive = true, location = Street } }
+scene "Intro" at_time "10:00" duration 5m {
+  setup Clue1 "Note on bench"
+  dialogue Hero: "Ep 1."
+}
+scene "Post_Battle_Detransform" after "Intro" duration 5m {
+  payoff Clue1
+  dialogue Hero: "Done ep 1."
+}
+`,
+      "ep02.kn": `
+continues "ep01.kn"
+scene "Post_Battle_Detransform" at_time "12:00" duration 5m {
+  dialogue Hero: "Done ep 2."
+}
+`,
+    });
+    const res = compileKanon(resolver.resolve("root", "ep02.kn").source, "ep02.kn", { resolver });
+    assert.equal(res.ok, true, JSON.stringify(res.diagnostics));
+
+    const tl = exportStoryGraph(res, { kind: "timeline", format: "mermaid" });
+    assert.match(tl, /sc_00_Intro\["Intro/);
+    assert.match(tl, /sc_01_Post_Battle_Detransform\["Post_Battle_Detransform/);
+    assert.match(tl, /sc_02_Post_Battle_Detransform\["Post_Battle_Detransform/);
+    assert.match(tl, /sc_00_Intro -->\|"after"\| sc_01_Post_Battle_Detransform/);
+    assert.match(tl, /sc_01_Post_Battle_Detransform --> sc_02_Post_Battle_Detransform/);
+
+    const setups = exportStoryGraph(res, { kind: "setups", format: "mermaid" });
+    assert.match(setups, /sc_s_00_Intro\["Intro"\]/);
+    assert.match(setups, /sc_s_01_Post_Battle_Detransform\["Post_Battle_Detransform"\]/);
+  });
+
+  it("separates active vs parked cast, collapses setup moves with compactMoves, and emits compact CSS SVG", () => {
+    const src = `
+location Home
+location Streets { adjacent = [Home] }
+character Hero { name = "Hero", state { alive = true, location = Home } }
+character Sidekick { name = "Sidekick", state { alive = true, location = Home } }
+character ParkedA { name = "Parked A", state { alive = true, location = Streets } }
+character ParkedB { name = "Parked B", state { alive = true, location = Streets } }
+scene "Meet" {
+  move Hero to Streets
+  move Sidekick to Streets
+  dialogue Hero: "Just us talking here."
+}
+`;
+    const res = compileKanon(src, "cast.kn", { recordSteps: true });
+    assert.equal(res.ok, true, JSON.stringify(res.diagnostics));
+
+    const compact = buildStoryboard(res, { activeCastOnly: true, compactMoves: true });
+    const panels = compact.scenes[0]!.panels;
+    assert.equal(panels.length, 2, "Expected 2 consecutive moves to collapse into 1 staging panel + 1 dialogue panel");
+    assert.equal(panels[0]!.shotType, "WIDE");
+    assert.ok(panels[0]!.continuityTags.includes("STAGING_GROUP"));
+    assert.deepEqual(
+      panels[1]!.presentCharacters.map((c) => c.id),
+      ["Hero", "Sidekick"],
+    );
+    assert.deepEqual(
+      panels[1]!.backgroundCharacters?.map((c) => c.id),
+      ["ParkedA", "ParkedB"],
+    );
+
+    const html = formatStoryboardHtml(compact);
+    assert.ok(html.includes(".sb-bg {"));
+    assert.ok(html.includes("+2 parked"));
+    assert.ok(!html.includes('font-family="monospace"'));
   });
 });
 

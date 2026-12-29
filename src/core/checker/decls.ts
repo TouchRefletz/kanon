@@ -2412,6 +2412,7 @@ export function validateDeclarations(ctx: CheckerContext): void {
       traits: merged.appliedTraits,
       consts: constValues,
       secret,
+      span: decl.id.span,
     });
     setOwn(itemSchemas, decl.id.name, { constTypes, varTypes });
     setOwn(initialItems, decl.id.name, { owner, container, location, custom: customValues });

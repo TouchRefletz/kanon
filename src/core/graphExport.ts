@@ -60,8 +60,12 @@ export function buildStoryGraph(
   if (kind === "all" || kind === "timeline") {
     const nodes: GraphNode[] = [];
     const edges: GraphEdge[] = [];
+    const sceneNodeIds: string[] = [];
+    const lastSceneNodeIdByName = new Map<string, string>();
     for (let i = 0; i < checked.scenes.length; i++) {
       const sc = checked.scenes[i]!;
+      const nodeId = safeId(`sc_${String(i).padStart(2, "0")}`, sc.name);
+      sceneNodeIds.push(nodeId);
       const iv = getOwn(compileResult.sceneIntervals ?? {}, sc.name);
       const timeStr = iv
         ? ` [${formatMinutesAsClock(iv.startMin)}-${formatMinutesAsClock(iv.endMin)}]`
@@ -70,33 +74,37 @@ export function buildStoryGraph(
           : "";
       const tlStr = sc.timeline !== "main" ? ` (${sc.timeline})` : "";
       nodes.push({
-        id: safeId("sc", sc.name),
+        id: nodeId,
         label: `${sc.name}${tlStr}${timeStr}`,
         group: sc.timeline,
       });
       if (sc.after) {
         edges.push({
-          from: safeId("sc", sc.after.sceneName),
-          to: safeId("sc", sc.name),
+          from:
+            lastSceneNodeIdByName.get(sc.after.sceneName) ??
+            safeId("sc", sc.after.sceneName),
+          to: nodeId,
           label: sc.after.offsetMinutes > 0 ? `after +${sc.after.offsetMinutes}m` : "after",
           style: "solid",
         });
       } else if (sc.concurrentWith) {
         edges.push({
-          from: safeId("sc", sc.concurrentWith.sceneName),
-          to: safeId("sc", sc.name),
+          from:
+            lastSceneNodeIdByName.get(sc.concurrentWith.sceneName) ??
+            safeId("sc", sc.concurrentWith.sceneName),
+          to: nodeId,
           label: "concurrent",
           style: "dashed",
         });
       } else if (i > 0) {
-        const prev = checked.scenes[i - 1]!;
         edges.push({
-          from: safeId("sc", prev.name),
-          to: safeId("sc", sc.name),
+          from: sceneNodeIds[i - 1]!,
+          to: nodeId,
           label: "",
           style: sc.timeline === "main" ? "solid" : "dashed",
         });
       }
+      lastSceneNodeIdByName.set(sc.name, nodeId);
     }
     graphs.push({ kind: "timeline", title: "Scene Timeline", nodes, edges });
   }
@@ -195,26 +203,37 @@ export function buildStoryGraph(
   if (kind === "all" || kind === "setups") {
     const nodes: GraphNode[] = [];
     const edges: GraphEdge[] = [];
+    const addedSceneNodes = new Set<string>();
+    const addSceneNode = (id: string, label: string) => {
+      if (!addedSceneNodes.has(id)) {
+        addedSceneNodes.add(id);
+        nodes.push({ id, label, group: "scene" });
+      }
+    };
     const openIds = new Set((compileResult.finalState?.openSetups ?? []).map((s) => s.id));
-    for (const sc of checked.scenes) {
+    for (let i = 0; i < checked.scenes.length; i++) {
+      const sc = checked.scenes[i]!;
+      const scNodeId = safeId(`sc_s_${String(i).padStart(2, "0")}`, sc.name);
       for (const stmt of sc.statements) {
         if (stmt.kind === "SetupStmt") {
           const isOpen = openIds.has(stmt.id.name);
+          addSceneNode(scNodeId, sc.name);
           nodes.push({
             id: safeId("setup", stmt.id.name),
             label: `${stmt.id.name} (${isOpen ? "OPEN" : "PAID OFF"})`,
             group: isOpen ? "open" : "resolved",
           });
           edges.push({
-            from: safeId("sc_s", sc.name),
+            from: scNodeId,
             to: safeId("setup", stmt.id.name),
             label: "setup",
             style: "solid",
           });
         } else if (stmt.kind === "PayoffStmt") {
+          addSceneNode(scNodeId, sc.name);
           edges.push({
             from: safeId("setup", stmt.id.name),
-            to: safeId("sc_s", sc.name),
+            to: scNodeId,
             label: "payoff",
             style: "solid",
           });

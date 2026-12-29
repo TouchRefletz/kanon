@@ -143,7 +143,7 @@ Usage:
   kanon check <file.kn | dir> [--json] [--no-color] [--finale] [--strict] [--explicit] [--lint] [--verbose|-v] [--quiet|-q] [--from-state <path>] [--audit-scope <mode>]
   kanon state <file.kn> [--format md|json] [--out <path>] [--chars <a,b>] [--locations <x,y>] [--compact] [--from-state <path>] [--finale] [--no-color]
   kanon export <file.kn> [--format fountain] [--out <path>] [--title <text>] [--include-notes] [--from-state <path>] [--finale] [--strict] [--no-color]
-  kanon storyboard <file.kn> [--format html|md|json] [--out <path>] [--title <text>] [--scene <name>] [--from-state <path>] [--finale] [--strict] [--no-color]
+  kanon storyboard <file.kn> [--format html|md|json] [--out <path>] [--title <text>] [--scene <name>] [--active-cast] [--compact] [--from-state <path>] [--finale] [--strict] [--no-color]
   kanon graph <file.kn> [--kind all|timeline|locations|knowledge|setups] [--format mermaid|dot|json] [--out <path>] [--from-state <path>] [--finale] [--strict] [--no-color]
   kanon fmt <file.kn | dir> [--write] [--check]
   kanon audit <file.kn> [options]
@@ -582,6 +582,8 @@ async function main(): Promise<number> {
     let title: string | undefined;
     let sceneFilter: string | undefined;
     let fromStatePath: string | undefined;
+    let activeCastFlag = false;
+    let compactFlag = false;
     let finaleFlag = false;
     let strictFlag = false;
     let noColorFlag = envNoColor;
@@ -625,7 +627,9 @@ async function main(): Promise<number> {
           return 1;
         }
         i += 1;
-      } else if (arg === "--finale") finaleFlag = true;
+      } else if (arg === "--active-cast") activeCastFlag = true;
+      else if (arg === "--compact") compactFlag = true;
+      else if (arg === "--finale") finaleFlag = true;
       else if (arg === "--strict") strictFlag = true;
       else if (arg === "--no-color") noColorFlag = true;
       else if (arg.startsWith("-")) {
@@ -664,6 +668,8 @@ async function main(): Promise<number> {
     const board = buildStoryboard(result, {
       ...(title ? { title } : {}),
       ...(sceneFilter ? { scene: sceneFilter } : {}),
+      ...(activeCastFlag ? { activeCastOnly: true } : {}),
+      ...(compactFlag ? { compactMoves: true } : {}),
     });
     const output =
       format === "json"

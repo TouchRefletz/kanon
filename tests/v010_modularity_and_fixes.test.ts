@@ -372,4 +372,51 @@ scene "S1" {
     assert.ok(defScene);
     assert.equal(defScene.range.start.line, 4);
   });
+
+  it("reports real declaration spans (not ep:1:1) for UnusedEntityLintWarning across continues", () => {
+    const resolver = new InMemoryModuleResolver({
+      "bible/world.kn": [
+        `location Hub`,
+        `world {`,
+        `  var cataclysm_used: Bool = false`,
+        `}`,
+      ].join("\n"),
+      "bible/items.kn": [
+        `item PeacockBrooch {`,
+        `  location = Hub`,
+        `  secret = true`,
+        `  keywords = ["brooch", "peacock"]`,
+        `}`,
+      ].join("\n"),
+      "ep01.kn": [
+        `import "bible/world.kn"`,
+        `import "bible/items.kn"`,
+        `character Hero { state { alive = true, location = Hub } }`,
+        `scene "S1" {`,
+        `  set world.cataclysm_used = true by Hero`,
+        `}`,
+      ].join("\n"),
+      "ep02.kn": [
+        `continues "ep01.kn"`,
+        `scene "S2" {`,
+        `  dialogue Hero: "Next episode."`,
+        `}`,
+      ].join("\n"),
+    });
+
+    const res = compileKanon(resolver.resolve("root", "ep02.kn").source, "ep02.kn", {
+      resolver,
+      lint: true,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res.diagnostics));
+    const lintWarnings = res.diagnostics.filter((d) => d.code === "UnusedEntityLintWarning");
+    const worldWarn = lintWarnings.find((w) => w.message.includes("cataclysm_used"));
+    const itemWarn = lintWarnings.find((w) => w.message.includes("PeacockBrooch"));
+    assert.ok(worldWarn, "Expected UnusedEntityLintWarning for world.cataclysm_used");
+    assert.ok(itemWarn, "Expected UnusedEntityLintWarning for PeacockBrooch");
+    assert.equal(worldWarn.span.file, "bible/world.kn");
+    assert.equal(worldWarn.span.start.line, 3);
+    assert.equal(itemWarn.span.file, "bible/items.kn");
+    assert.equal(itemWarn.span.start.line, 1);
+  });
 });

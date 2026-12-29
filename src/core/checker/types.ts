@@ -109,6 +109,7 @@ export interface ItemMeta {
   consts: Record<string, RuntimeValue>;
   /** false = always visible; true = hidden except to root owner; string = Fact ID whose Knows reveals it */
   secret: boolean | string;
+  span?: Span;
 }
 
 export interface ItemSchema {

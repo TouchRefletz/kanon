@@ -49,6 +49,7 @@ export interface StoryboardPanel {
   adjacentLocations: string[];
   monitoredLocations: string[];
   presentCharacters: StoryboardCharacterInFrame[];
+  backgroundCharacters?: StoryboardCharacterInFrame[];
   propsInScene: StoryboardPropInFrame[];
   worldFlags: Record<string, RuntimeValue>;
   actionText?: string;
@@ -85,6 +86,10 @@ export interface StoryboardOptions {
   title?: string;
   scene?: string;
   includeNonVisual?: boolean;
+  /** Exclude characters who are merely parked at the location and never participate in the scene. */
+  activeCastOnly?: boolean;
+  /** Collapse consecutive un-annotated `move` statements into a single WIDE staging panel. */
+  compactMoves?: boolean;
 }
 
 const VISUAL_STMT_KINDS = new Set<SceneStmt["kind"]>([
@@ -158,6 +163,128 @@ function getDisplayName(
     return meta?.name || humanizeIdent(charId);
   }
   return humanizeIdent(ident);
+}
+
+function collectSceneActiveCharIds(checked: CheckedProgram, scene: SceneDecl): Set<string> {
+  const active = new Set<string>();
+  const addRef = (raw: string | undefined | null) => {
+    if (!raw) return;
+    const cid = resolveCharId(checked, raw);
+    if (cid) active.add(cid);
+  };
+  for (const ch of scene.presentCharacters ?? []) addRef(ch.name);
+  for (const stmt of scene.statements) {
+    if (stmt.shot?.target) addRef(stmt.shot.target.name);
+    switch (stmt.kind) {
+      case "MoveStmt":
+        for (const c of stmt.characters) addRef(c.name);
+        break;
+      case "ActionStmt":
+        addRef(stmt.actor?.name);
+        break;
+      case "DialogueStmt":
+        addRef(stmt.character.name);
+        if (stmt.through?.kind === "entity") addRef(stmt.through.target.name);
+        break;
+      case "TransferStmt":
+        addRef(stmt.to?.name);
+        break;
+      case "DestroyStmt":
+        addRef(stmt.actor?.name);
+        break;
+      case "AssumeStmt":
+      case "UnmaskStmt":
+        addRef(stmt.character.name);
+        break;
+      case "ObserveStmt":
+        addRef(stmt.observer.name);
+        addRef(stmt.target?.name);
+        break;
+      case "LearnStmt":
+        addRef(stmt.character.name);
+        addRef(stmt.source?.name);
+        break;
+      case "InferStmt":
+        addRef(stmt.observer.name);
+        addRef(stmt.target.name);
+        break;
+      case "DeceiveStmt":
+        addRef(stmt.deceiver.name);
+        addRef(stmt.target.name);
+        break;
+      case "BroadcastStmt":
+        addRef(stmt.actor?.name);
+        break;
+      case "SetStmt":
+        addRef(stmt.actor?.name);
+        addRef(stmt.target.object.name);
+        break;
+      case "BatchSetStmt":
+        addRef(stmt.actor?.name);
+        for (const o of stmt.objects) addRef(o.name);
+        break;
+      case "SetupStmt":
+        for (const inv of stmt.involving ?? []) addRef(inv.name);
+        break;
+      case "AttachStmt":
+        for (const e of stmt.entities) addRef(e.name);
+        addRef(stmt.host.name);
+        break;
+      case "DetachStmt":
+        for (const e of stmt.entities) addRef(e.name);
+        break;
+      case "ForgetStmt":
+        for (const c of stmt.characters) addRef(c.name);
+        addRef(stmt.actor?.name);
+        break;
+      case "JoinFactionStmt":
+      case "LeaveFactionStmt":
+        addRef(stmt.character.name);
+        break;
+      case "SetRelationStmt":
+        addRef(stmt.from.name);
+        addRef(stmt.to.name);
+        addRef(stmt.actor?.name);
+        break;
+      case "TransferResourceStmt":
+        addRef(stmt.from.name);
+        addRef(stmt.to.name);
+        break;
+      case "ConsumeResourceStmt":
+      case "GrantResourceStmt":
+        addRef(stmt.owner.name);
+        break;
+      default:
+        break;
+    }
+  }
+  return active;
+}
+
+function partitionCharacters(
+  allAtLoc: StoryboardCharacterInFrame[],
+  sceneActiveIds: ReadonlySet<string>,
+  activeCastOnly: boolean,
+): {
+  presentCharacters: StoryboardCharacterInFrame[];
+  backgroundCharacters?: StoryboardCharacterInFrame[];
+} {
+  const active: StoryboardCharacterInFrame[] = [];
+  const bg: StoryboardCharacterInFrame[] = [];
+  for (const ch of allAtLoc) {
+    if (sceneActiveIds.has(ch.id)) active.push(ch);
+    else bg.push(ch);
+  }
+  if (activeCastOnly) {
+    return {
+      presentCharacters: active,
+      ...(bg.length > 0 ? { backgroundCharacters: bg } : {}),
+    };
+  }
+  return {
+    presentCharacters: allAtLoc,
+    ...(bg.length > 0 ? { backgroundCharacters: bg } : {}),
+  };
 }
 
 function resolveEffectiveItemLoc(snap: Snapshot, itemId: string, seen = new Set<string>()): string | null {
@@ -385,6 +512,9 @@ export function buildStoryboard(
     const snapBefore = compileResult.snapshots[globalSceneIdx] ?? checked.initialSnapshot;
     const sceneTrace = traceByScene.get(globalSceneIdx) ?? [];
     const baseLocation = detectSceneLocation(checked, scene, snapBefore);
+    const sceneActiveIds = collectSceneActiveCharIds(checked, scene);
+    const activeCastOnly = Boolean(options?.activeCastOnly);
+    const compactMoves = Boolean(options?.compactMoves);
     let currentLocation = baseLocation;
     const panels: StoryboardPanel[] = [];
     const sceneTags = timelineTags(scene);
@@ -406,7 +536,11 @@ export function buildStoryboard(
       baseLocation !== null &&
       (!firstStmt || (firstStmt.kind !== "MoveStmt" && !firstStmt.shot));
     if (shouldEmitEstablishing) {
-      const present = collectPresentCharacters(checked, snapBefore, baseLocation);
+      const partitioned = partitionCharacters(
+        collectPresentCharacters(checked, snapBefore, baseLocation),
+        sceneActiveIds,
+        activeCastOnly,
+      );
       const props = collectPropsInScene(checked, snapBefore, baseLocation);
       addPanel({
         sceneName: scene.name,
@@ -418,7 +552,7 @@ export function buildStoryboard(
         location: baseLocation,
         adjacentLocations: [...(getOwn(checked.locationAdjacency, baseLocation) ?? [])],
         monitoredLocations: [...(getOwn(checked.locationMonitors, baseLocation) ?? [])],
-        presentCharacters: present,
+        ...partitioned,
         propsInScene: props,
         worldFlags: { ...snapBefore.world },
         continuityTags: [...sceneTags],
@@ -429,6 +563,55 @@ export function buildStoryboard(
       const stmt = scene.statements[sIdx]!;
       if (!options?.includeNonVisual && !stmt.shot && !VISUAL_STMT_KINDS.has(stmt.kind)) {
         continue;
+      }
+
+      // Optionally collapse consecutive un-annotated `move` statements into one staging panel
+      if (compactMoves && stmt.kind === "MoveStmt" && !stmt.shot) {
+        let endIdx = sIdx;
+        const moveSummaries: string[] = [];
+        let lastLoc: string | null = stmt.to?.name ?? null;
+        while (endIdx < scene.statements.length) {
+          const cur = scene.statements[endIdx]!;
+          if (cur.kind !== "MoveStmt" || cur.shot) break;
+          const tr = sceneTrace.find((t) => t.stmtIndex === endIdx);
+          const curSnap =
+            tr?.snapshotAfter ?? compileResult.snapshots[globalSceneIdx + 1] ?? snapBefore;
+          const names = cur.characters.map((c) => getDisplayName(checked, c.name, curSnap)).join(", ");
+          moveSummaries.push(`${names} -> ${cur.to?.name ?? "offscreen"}`);
+          lastLoc = cur.to?.name ?? null;
+          endIdx += 1;
+        }
+        const finalMoveIdx = endIdx - 1;
+        if (finalMoveIdx > sIdx) {
+          const lastTrace = sceneTrace.find((t) => t.stmtIndex === finalMoveIdx);
+          const snap =
+            lastTrace?.snapshotAfter ?? compileResult.snapshots[globalSceneIdx + 1] ?? snapBefore;
+          currentLocation = lastLoc;
+          const partitioned = partitionCharacters(
+            collectPresentCharacters(checked, snap, lastLoc),
+            sceneActiveIds,
+            activeCastOnly,
+          );
+          const props = collectPropsInScene(checked, snap, lastLoc);
+          addPanel({
+            sceneName: scene.name,
+            stmtIndex: sIdx,
+            stmtKind: "MoveStmt",
+            line: stmt.span.start.line,
+            shotType: "WIDE",
+            focus: lastLoc,
+            location: lastLoc,
+            adjacentLocations: lastLoc ? [...(getOwn(checked.locationAdjacency, lastLoc) ?? [])] : [],
+            monitoredLocations: lastLoc ? [...(getOwn(checked.locationMonitors, lastLoc) ?? [])] : [],
+            ...partitioned,
+            propsInScene: props,
+            worldFlags: { ...snap.world },
+            actionText: `Staging: ${moveSummaries.join("; ")}.`,
+            continuityTags: [...new Set([...sceneTags, "STAGING_GROUP"])],
+          });
+          sIdx = finalMoveIdx;
+          continue;
+        }
       }
 
       const traceEntry = sceneTrace.find((t) => t.stmtIndex === sIdx);
@@ -459,7 +642,9 @@ export function buildStoryboard(
         if (loc) panelLoc = loc;
       }
 
-      const present = collectPresentCharacters(checked, snap, panelLoc);
+      const allAtLoc = collectPresentCharacters(checked, snap, panelLoc);
+      const partitioned = partitionCharacters(allAtLoc, sceneActiveIds, activeCastOnly);
+      const present = partitioned.presentCharacters;
       const props = collectPropsInScene(checked, snap, panelLoc);
       const tags = [...sceneTags];
       let focus: string | null = stmt.shot?.target?.name ?? null;
@@ -561,7 +746,7 @@ export function buildStoryboard(
         location: panelLoc,
         adjacentLocations: panelLoc ? [...(getOwn(checked.locationAdjacency, panelLoc) ?? [])] : [],
         monitoredLocations: panelLoc ? [...(getOwn(checked.locationMonitors, panelLoc) ?? [])] : [],
-        presentCharacters: present,
+        ...partitioned,
         propsInScene: props,
         worldFlags: { ...snap.world },
         ...(actionText !== undefined ? { actionText } : {}),
@@ -666,47 +851,61 @@ function renderPanelSvg(panel: StoryboardPanel): string {
   const roomW = 232;
   const roomH = 104;
 
-  const borderColor = panel.continuityTags.includes("RECOUNT")
-    ? "#dc2626"
+  const borderCls = panel.continuityTags.includes("RECOUNT")
+    ? "sb-room sb-recount"
     : panel.continuityTags.includes("FLASHBACK")
-      ? "#7c3aed"
+      ? "sb-room sb-fb"
       : panel.continuityTags.includes("FLASHFORWARD")
-        ? "#0284c7"
-        : "#334155";
+        ? "sb-room sb-ff"
+        : "sb-room";
 
   const svgParts: string[] = [
-    `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Blocking diagram for ${escapeHtml(panel.panelId)}">`,
-    `<rect x="0" y="0" width="${w}" height="${h}" rx="8" fill="#0f172a"/>`,
-    `<rect x="${roomX}" y="${roomY}" width="${roomW}" height="${roomH}" rx="6" fill="#1e293b" stroke="${borderColor}" stroke-width="2"/>`,
-    `<text x="${roomX + 8}" y="18" fill="#94a3b8" font-size="10" font-family="monospace">${escapeHtml(panel.location ?? "OFFSCREEN")}</text>`,
-    `<text x="${w - 10}" y="18" text-anchor="end" fill="#38bdf8" font-size="9" font-family="monospace">${escapeHtml(panel.shotType)}</text>`,
+    `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Blocking ${escapeHtml(panel.panelId)}">`,
+    `<rect class="sb-bg" width="${w}" height="${h}" rx="8"/>`,
+    `<rect class="${borderCls}" x="${roomX}" y="${roomY}" width="${roomW}" height="${roomH}" rx="6"/>`,
+    `<text class="sb-loc" x="${roomX + 8}" y="18">${escapeHtml(panel.location ?? "OFFSCREEN")}</text>`,
+    `<text class="sb-shot" x="${w - 10}" y="18" text-anchor="end">${escapeHtml(panel.shotType)}</text>`,
   ];
 
   // Adjacency indicators at bottom
   if (panel.adjacentLocations.length > 0) {
     const adjLabel = `-> ${panel.adjacentLocations.slice(0, 3).join(", ")}`;
     svgParts.push(
-      `<text x="${roomX + 8}" y="${h - 8}" fill="#64748b" font-size="9" font-family="monospace">${escapeHtml(adjLabel)}</text>`,
+      `<text class="sb-adj" x="${roomX + 8}" y="${h - 8}">${escapeHtml(adjLabel)}</text>`,
     );
   }
 
-  // Deterministic character placement on a circle/row inside the room
-  const chars = panel.presentCharacters;
-  for (let idx = 0; idx < chars.length; idx++) {
-    const c = chars[idx]!;
-    const cx = roomX + Math.round(((idx + 1) / (chars.length + 1)) * roomW);
+  // Highlight active scene cast in SVG; collapse parked/background characters into a compact badge
+  const bgList = panel.backgroundCharacters ?? [];
+  const bgIds = new Set(bgList.map((b) => b.id));
+  const activeToDraw = panel.presentCharacters.filter((c) => !bgIds.has(c.id));
+  const charsToDraw = activeToDraw.length > 0 ? activeToDraw : panel.presentCharacters.slice(0, 6);
+  const parkedCount =
+    activeToDraw.length > 0
+      ? bgList.length
+      : Math.max(0, panel.presentCharacters.length - charsToDraw.length);
+
+  for (let idx = 0; idx < charsToDraw.length; idx++) {
+    const c = charsToDraw[idx]!;
+    const cx = roomX + Math.round(((idx + 1) / (charsToDraw.length + 1)) * roomW);
     const cy = roomY + (idx % 2 === 0 ? 44 : 66);
     const isFocus = panel.focus === c.id;
     const fill = !c.alive ? "#475569" : c.persona ? "#a855f7" : isFocus ? "#38bdf8" : "#22c55e";
     svgParts.push(
-      `<circle cx="${cx}" cy="${cy}" r="11" fill="${fill}" stroke="${isFocus ? "#f8fafc" : "#0f172a"}" stroke-width="${isFocus ? 2 : 1}"/>`,
+      `<circle cx="${cx}" cy="${cy}" r="11" fill="${fill}" class="${isFocus ? "sb-focus" : "sb-node"}"/>`,
     );
     const initials = c.displayName.slice(0, 2).toUpperCase();
     svgParts.push(
-      `<text x="${cx}" y="${cy + 3}" text-anchor="middle" fill="#0f172a" font-size="8" font-weight="bold" font-family="sans-serif">${escapeHtml(initials)}</text>`,
+      `<text class="sb-init" x="${cx}" y="${cy + 3}">${escapeHtml(initials)}</text>`,
     );
     svgParts.push(
-      `<text x="${cx}" y="${cy + 23}" text-anchor="middle" fill="#e2e8f0" font-size="8" font-family="sans-serif">${escapeHtml(c.displayName.slice(0, 12))}${c.persona ? "*" : ""}</text>`,
+      `<text class="sb-lbl" x="${cx}" y="${cy + 23}">${escapeHtml(c.displayName.slice(0, 12))}${c.persona ? "*" : ""}</text>`,
+    );
+  }
+
+  if (parkedCount > 0) {
+    svgParts.push(
+      `<text class="sb-adj" x="${w - 10}" y="${h - 8}" text-anchor="end">+${parkedCount} parked</text>`,
     );
   }
 
@@ -717,10 +916,10 @@ function renderPanelSvg(panel: StoryboardPanel): string {
     const px = roomX + 10 + pIdx * 55;
     const py = roomY + roomH - 18;
     svgParts.push(
-      `<rect x="${px}" y="${py}" width="48" height="13" rx="3" fill="#f59e0b" fill-opacity="0.2" stroke="#f59e0b" stroke-width="0.8"/>`,
+      `<rect class="sb-prop" x="${px}" y="${py}" width="48" height="13" rx="3"/>`,
     );
     svgParts.push(
-      `<text x="${px + 24}" y="${py + 9}" text-anchor="middle" fill="#fde68a" font-size="7" font-family="monospace">${escapeHtml(pr.id.slice(0, 8))}</text>`,
+      `<text class="sb-prop-lbl" x="${px + 24}" y="${py + 9}">${escapeHtml(pr.id.slice(0, 8))}</text>`,
     );
   }
 
@@ -812,6 +1011,20 @@ export function formatStoryboardHtml(board: KanonStoryboard): string {
     .tag { font-size: 0.68rem; font-family: monospace; background: #1e293b; color: #cbd5e1; padding: 0.1rem 0.4rem; border-radius: 4px; }
     .prompt-box { margin-top: 0.4rem; font-size: 0.75rem; color: #94a3b8; }
     .prompt-box pre { white-space: pre-wrap; word-break: break-word; background: #020617; padding: 0.5rem; border-radius: 6px; border: 1px solid #1e293b; margin: 0.35rem 0 0; }
+    .sb-bg { fill: #0f172a; }
+    .sb-room { fill: #1e293b; stroke: #334155; stroke-width: 2; }
+    .sb-recount { stroke: #dc2626; }
+    .sb-fb { stroke: #7c3aed; }
+    .sb-ff { stroke: #0284c7; }
+    .sb-loc { fill: #94a3b8; font-size: 10px; font-family: monospace; }
+    .sb-shot { fill: #38bdf8; font-size: 9px; font-family: monospace; }
+    .sb-adj { fill: #64748b; font-size: 9px; font-family: monospace; }
+    .sb-focus { stroke: #f8fafc; stroke-width: 2; }
+    .sb-node { stroke: #0f172a; stroke-width: 1; }
+    .sb-init { text-anchor: middle; fill: #0f172a; font-size: 8px; font-weight: bold; font-family: sans-serif; }
+    .sb-lbl { text-anchor: middle; fill: #e2e8f0; font-size: 8px; font-family: sans-serif; }
+    .sb-prop { fill: #f59e0b; fill-opacity: 0.2; stroke: #f59e0b; stroke-width: 0.8; }
+    .sb-prop-lbl { text-anchor: middle; fill: #fde68a; font-size: 7px; font-family: monospace; }
   </style>
 </head>
 <body>
