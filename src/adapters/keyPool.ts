@@ -102,6 +102,16 @@ export function parseRetryDelayMs(
   return null;
 }
 
+export type KeyPoolEvent =
+  | { type: "throttle_wait"; keyIndex: number; waitMs: number; reason: "rpm" | "tpm" | "cooldown" }
+  | { type: "rate_limit"; keyIndex: number; cooldownMs: number; isDaily: boolean }
+  | { type: "key_retired"; keyIndex: number; reason: string };
+
+export type ProviderLogEvent =
+  | KeyPoolEvent
+  | { type: "retry"; attempt: number; maxAttempts: number; delayMs: number; reason: string }
+  | { type: "timeout"; attempt: number; timeoutMs: number };
+
 export interface KeyPoolOptions {
   apiKeys: readonly string[];
   rpmPerKey?: number;
@@ -109,6 +119,7 @@ export interface KeyPoolOptions {
   windowMs?: number;
   nowMs?: () => number;
   sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  onEvent?: (event: KeyPoolEvent) => void;
 }
 
 interface KeySlot {
@@ -134,6 +145,7 @@ export class RateLimitedKeyPool {
   private readonly windowMs: number;
   private readonly nowMs: () => number;
   private readonly sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly onEvent?: (event: KeyPoolEvent) => void;
   private roundRobin = 0;
 
   constructor(options: KeyPoolOptions) {
@@ -154,6 +166,7 @@ export class RateLimitedKeyPool {
     this.windowMs = Math.max(1000, Math.floor(options.windowMs ?? DEFAULT_WINDOW_MS));
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.sleepImpl = options.sleepImpl ?? abortableSleep;
+    if (options.onEvent) this.onEvent = options.onEvent;
   }
 
   get size(): number {
@@ -250,23 +263,44 @@ export class RateLimitedKeyPool {
 
       // Compute earliest time any non-retired key becomes ready
       let minWait = Number.POSITIVE_INFINITY;
-      for (const slot of this.slots) {
+      let waitKeyIndex = 0;
+      let waitReason: "rpm" | "tpm" | "cooldown" = "cooldown";
+      for (let i = 0; i < this.slots.length; i++) {
+        const slot = this.slots[i]!;
         const w = this.estimateWaitMs(slot, estimatedTokens, now);
-        if (w < minWait) minWait = w;
+        if (w < minWait) {
+          minWait = w;
+          waitKeyIndex = i;
+          if (slot.cooldownUntil > now) {
+            waitReason = "cooldown";
+          } else {
+            const { rpm } = this.slotUsage(slot, now);
+            waitReason =
+              this.rpmPerKey > 0 && rpm + 1 > this.rpmPerKey ? "rpm" : "tpm";
+          }
+        }
       }
 
       if (!Number.isFinite(minWait)) {
         throw new Error("All API keys in the pool are exhausted or retired.");
       }
 
-      await this.sleepImpl(Math.max(10, Math.ceil(minWait)), signal);
+      const sleepMs = Math.max(10, Math.ceil(minWait));
+      this.onEvent?.({
+        type: "throttle_wait",
+        keyIndex: waitKeyIndex,
+        waitMs: sleepMs,
+        reason: waitReason,
+      });
+      await this.sleepImpl(sleepMs, signal);
     }
   }
 
-  retireKey(keyIndex: number): void {
+  retireKey(keyIndex: number, reason = "invalid or unauthorized key"): void {
     const slot = this.slots[keyIndex];
     if (!slot) return;
     slot.retired = true;
+    this.onEvent?.({ type: "key_retired", keyIndex, reason });
   }
 
   hasActiveKeys(): boolean {
@@ -278,6 +312,8 @@ export class RateLimitedKeyPool {
     if (!slot) return;
     if (isDailyExhausted) {
       slot.retired = true;
+      this.onEvent?.({ type: "rate_limit", keyIndex, cooldownMs: 0, isDaily: true });
+      this.onEvent?.({ type: "key_retired", keyIndex, reason: "daily quota exhausted" });
       return;
     }
     const now = this.nowMs();
@@ -286,6 +322,7 @@ export class RateLimitedKeyPool {
     const backoff = Math.min(MAX_RETRY_DELAY_MS, Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, rawBackoff));
     slot.strikes += 1;
     slot.cooldownUntil = Math.max(slot.cooldownUntil, now + backoff);
+    this.onEvent?.({ type: "rate_limit", keyIndex, cooldownMs: backoff, isDaily: false });
   }
 
   reportSuccess(keyIndex: number): void {

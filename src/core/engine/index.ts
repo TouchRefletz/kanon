@@ -11,12 +11,16 @@ import {
   computeSnapshotDiff,
   finalizeAuditPayload,
   type OverrideParticipantContext,
+  type OpenSetupContextEntry,
+  type ParticipantBeliefEntry,
   type RecentOverrideSummary,
+  type RelationContextEntry,
   type RuleStateValue,
   type SceneActionSummary,
   type SceneAllowSummary,
   type SceneArrivalSummary,
   type SceneParticipantSummary,
+  type SceneRelationHistoryEntry,
   selectRelevantFacts,
   selectRelevantItems,
   selectRelevantWorldVars,
@@ -34,7 +38,9 @@ import { cloneRecord, getOwn, hasOwn, setOwn, sha256Hex } from "../safeRecord.js
 import type { Span } from "../span.js";
 import {
   type KanonStateCheckpoint,
+  type RelationHistoryEntry,
   type SerializedCheckpointMark,
+  type SerializedOpenSetup,
   type SerializedPermanentOverride,
   type SerializedSeriesObligation,
   STATE_CHECKPOINT_SCHEMA_VERSION,
@@ -87,6 +93,7 @@ import {
   type ExecuteOptions,
   type ExecutionResult,
   type MainSceneEntry,
+  type OpenSetupState,
   type PendingDialogueDraft,
   type RecountReport,
   type SavedCheckpoint,
@@ -396,6 +403,45 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     }
   }
   const occurrenceCounts = new Map<string, number>();
+
+  const openSetups = new Map<string, OpenSetupState>();
+  const paidOffSetups = new Set<string>();
+  const relationHistory = new Map<string, RelationHistoryEntry[]>();
+  const recordRelationChange = (
+    relId: string,
+    pairKey: string,
+    before: RuntimeValue,
+    after: RuntimeValue,
+    sceneName: string,
+  ): void => {
+    if (before === after) return;
+    const key = `${relId}:${pairKey}`;
+    let hist = relationHistory.get(key);
+    if (!hist) {
+      hist = [];
+      relationHistory.set(key, hist);
+    }
+    hist.push({ scene: sceneName, before, after });
+    if (hist.length > 10) hist.splice(0, hist.length - 10);
+  };
+  if (initialState?.openSetups) {
+    for (const s of initialState.openSetups) {
+      openSetups.set(s.id, {
+        id: s.id,
+        description: s.description,
+        originScene: s.originScene,
+        originSceneIndex: -1,
+        priorScenesOpen: s.scenesOpen,
+        involving: [...s.involving],
+        span: cpSyntheticSpan,
+      });
+    }
+  }
+  if (initialState?.relationHistory) {
+    for (const [k, entries] of Object.entries(initialState.relationHistory)) {
+      relationHistory.set(k, entries.map((e) => ({ ...e })));
+    }
+  }
 
   const mainCheckpoints = new Map<string, SavedCheckpoint>();
   if (initialState) {
@@ -1621,6 +1667,10 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         moveCharactersWithAttachments,
         checkUnmaskLaws,
         checkStepLaws,
+        openSetups,
+        paidOffSetups,
+        relationHistory,
+        recordRelationChange,
       };
       for (const stmt of scene.statements) {
         switch (stmt.kind) {
@@ -1877,6 +1927,118 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
       };
 
       const hasDraftItemStates = Object.keys(scopedItemStates).length > 0;
+
+      // Deepened Layer 2 context: 2nd-order beliefs, relations (+ lastChange), factions, resources (mask-safe)
+      const speakerId = draft.meta.id;
+      const speakerCharAtLine = getOwn(draft.charactersAtLine, speakerId);
+      const allowedFactIdSet = new Set(relevantFacts.map((f) => f.id));
+      const relevantTargetIds = new Set<string>(draft.presentRawIds);
+      for (const chId of Object.keys(draft.charactersAtLine)) {
+        if (chId === speakerId) continue;
+        const cState = getOwn(draft.charactersAtLine, chId);
+        if (!cState) continue;
+        const display = formatCharacterForObserver(
+          chId,
+          cState.persona,
+          speakerId,
+          draft.speakerKnowledgeFull,
+          program,
+        );
+        if (
+          draft.nearbyCharacters.includes(chId) ||
+          draft.nearbyCharacters.includes(display) ||
+          draft.monitoredCharacters.includes(chId) ||
+          draft.monitoredCharacters.includes(display) ||
+          draft.text.toLowerCase().includes(chId.toLowerCase()) ||
+          (cState.persona !== null && draft.text.toLowerCase().includes(cState.persona.toLowerCase()))
+        ) {
+          relevantTargetIds.add(chId);
+        }
+      }
+
+      const speakerBeliefs: Record<string, Record<string, EpistemicState>> = {};
+      if (speakerCharAtLine?.beliefs) {
+        for (const [tId, fMap] of Object.entries(speakerCharAtLine.beliefs)) {
+          if (!relevantTargetIds.has(tId)) continue;
+          const tState = getOwn(draft.charactersAtLine, tId);
+          if (!tState) continue;
+          const filteredMap: Record<string, EpistemicState> = {};
+          for (const [fId, st] of Object.entries(fMap)) {
+            if (st !== "Unaware" && allowedFactIdSet.has(fId)) {
+              setOwn(filteredMap, fId, st);
+            }
+          }
+          if (Object.keys(filteredMap).length > 0) {
+            const safeDisplay = formatCharacterForObserver(
+              tId,
+              tState.persona,
+              speakerId,
+              draft.speakerKnowledgeFull,
+              program,
+            );
+            setOwn(speakerBeliefs, safeDisplay, filteredMap);
+          }
+        }
+      }
+      const hasSpeakerBeliefs = Object.keys(speakerBeliefs).length > 0;
+
+      const relevantRelations: RelationContextEntry[] = [];
+      const relsSnap = draft.relationsAtLine ?? currSnap.relations;
+      for (const relInfo of Object.values(program.relations)) {
+        const relMap = relsSnap ? getOwn(relsSnap, relInfo.id) : undefined;
+        for (const otherId of relevantTargetIds) {
+          if (otherId === speakerId) continue;
+          const otherChar = getOwn(draft.charactersAtLine, otherId);
+          if (!otherChar) continue;
+          const pairKey = `${speakerId}->${otherId}`;
+          const curVal = relMap ? (getOwn(relMap, pairKey) ?? relInfo.defaultValue) : relInfo.defaultValue;
+          const hist = relationHistory.get(`${relInfo.id}:${pairKey}`);
+          const lastChange = hist && hist.length > 0 ? hist[hist.length - 1] : undefined;
+          if (curVal !== relInfo.defaultValue || lastChange !== undefined) {
+            const safeOther = formatCharacterForObserver(
+              otherId,
+              otherChar.persona,
+              speakerId,
+              draft.speakerKnowledgeFull,
+              program,
+            );
+            relevantRelations.push({
+              relation: relInfo.id,
+              other: safeOther,
+              value: curVal,
+              ...(lastChange ? { lastChange: { ...lastChange } } : {}),
+            });
+          }
+        }
+      }
+      relevantRelations.sort((a, b) =>
+        a.relation !== b.relation
+          ? a.relation.localeCompare(b.relation)
+          : a.other.localeCompare(b.other),
+      );
+
+      const speakerFactions: string[] = [];
+      const facSnap = draft.factionsAtLine ?? currSnap.factions;
+      if (facSnap) {
+        for (const [facId, members] of Object.entries(facSnap)) {
+          if (members.includes(speakerId)) speakerFactions.push(facId);
+        }
+        speakerFactions.sort();
+      }
+
+      const speakerResources: Record<string, number> = {};
+      const resSnap = draft.resourcesAtLine ?? currSnap.resources;
+      if (resSnap) {
+        for (const [resId, resInfo] of Object.entries(program.resources)) {
+          const balances = getOwn(resSnap, resId);
+          const val = balances ? (getOwn(balances, speakerId) ?? resInfo.defaultValue) : resInfo.defaultValue;
+          if (val !== resInfo.defaultValue) {
+            setOwn(speakerResources, resId, val);
+          }
+        }
+      }
+      const hasSpeakerResources = Object.keys(speakerResources).length > 0;
+
       const dlgId = computeAuditItemId(
         "dialogue",
         {
@@ -1902,6 +2064,10 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           worldState: scopedWorldState,
           itemOwnership: scopedItemOwnership,
           ...(hasDraftItemStates ? { itemStates: scopedItemStates } : {}),
+          ...(hasSpeakerBeliefs ? { speakerBeliefs } : {}),
+          ...(relevantRelations.length > 0 ? { relevantRelations } : {}),
+          ...(speakerFactions.length > 0 ? { speakerFactions } : {}),
+          ...(hasSpeakerResources ? { speakerResources } : {}),
           sceneDialogueHistory: draft.sceneDialogueHistory,
           ...(draft.sceneEvents ? { sceneEvents: draft.sceneEvents } : {}),
           recentOverrides,
@@ -1937,6 +2103,10 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         worldState: scopedWorldState,
         itemOwnership: scopedItemOwnership,
         ...(hasDraftItemStates ? { itemStates: scopedItemStates } : {}),
+        ...(hasSpeakerBeliefs ? { speakerBeliefs } : {}),
+        ...(relevantRelations.length > 0 ? { relevantRelations } : {}),
+        ...(speakerFactions.length > 0 ? { speakerFactions } : {}),
+        ...(hasSpeakerResources ? { speakerResources } : {}),
         sceneDialogueHistory: draft.sceneDialogueHistory,
         ...(draft.sceneEvents ? { sceneEvents: draft.sceneEvents } : {}),
         recentOverrides,
@@ -1968,6 +2138,10 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           worldState: scopedWorldState,
           itemOwnership: scopedItemOwnership,
           ...(hasDraftItemStates ? { itemStates: scopedItemStates } : {}),
+          ...(hasSpeakerBeliefs ? { speakerBeliefs } : {}),
+          ...(relevantRelations.length > 0 ? { relevantRelations } : {}),
+          ...(speakerFactions.length > 0 ? { speakerFactions } : {}),
+          ...(hasSpeakerResources ? { speakerResources } : {}),
           sceneDialogueHistory: draft.sceneDialogueHistory,
           ...(draft.sceneEvents ? { sceneEvents: draft.sceneEvents } : {}),
           recentOverrides,
@@ -2163,6 +2337,82 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         sceneLiveFacts = summarizeFacts(program.facts, currSnap.factTruths, activeFactIdsForScene);
       }
 
+      const participantIdSet = new Set(participants.map((p) => p.id));
+      const allowedSceneFactIdsForContext = new Set(sceneLiveFacts.map((f) => f.id));
+      const participantBeliefs: ParticipantBeliefEntry[] = [];
+      for (const p of participants) {
+        const ch = getOwn(currSnap.characters, p.id);
+        if (!ch?.beliefs) continue;
+        for (const [tId, fMap] of Object.entries(ch.beliefs)) {
+          if (!participantIdSet.has(tId)) continue;
+          for (const [fId, st] of Object.entries(fMap)) {
+            if (st !== "Unaware" && allowedSceneFactIdsForContext.has(fId)) {
+              participantBeliefs.push({ observer: p.id, target: tId, fact: fId, state: st });
+            }
+          }
+        }
+      }
+
+      const sceneRelationHistory: SceneRelationHistoryEntry[] = [];
+      for (const relInfo of Object.values(program.relations)) {
+        const relMap = currSnap.relations ? getOwn(currSnap.relations, relInfo.id) : undefined;
+        const seenPairs = new Set<string>();
+        if (relMap) {
+          for (const pk of Object.keys(relMap)) seenPairs.add(pk);
+        }
+        const prefix = `${relInfo.id}:`;
+        for (const hk of relationHistory.keys()) {
+          if (hk.startsWith(prefix)) seenPairs.add(hk.slice(prefix.length));
+        }
+        for (const pairKey of seenPairs) {
+          const arrow = pairKey.indexOf("->");
+          if (arrow < 0) continue;
+          const fromId = pairKey.slice(0, arrow);
+          const toId = pairKey.slice(arrow + 2);
+          if (!participantIdSet.has(fromId) && !participantIdSet.has(toId)) continue;
+          const current = relMap ? (getOwn(relMap, pairKey) ?? relInfo.defaultValue) : relInfo.defaultValue;
+          const hist = relationHistory.get(`${relInfo.id}:${pairKey}`) ?? [];
+          if (current !== relInfo.defaultValue || hist.length > 0) {
+            sceneRelationHistory.push({
+              relation: relInfo.id,
+              pair: pairKey,
+              current,
+              recentChanges: hist.slice(-3).map((h) => ({ ...h })),
+            });
+          }
+        }
+      }
+      sceneRelationHistory.sort((a, b) =>
+        a.relation !== b.relation ? a.relation.localeCompare(b.relation) : a.pair.localeCompare(b.pair),
+      );
+
+      const isLastSceneOfEp = sceneIdx === program.scenes.length - 1;
+      const sceneOpenSetups: OpenSetupContextEntry[] = [];
+      for (const s of openSetups.values()) {
+        const overlapsScene =
+          s.involving.length === 0 ||
+          s.involving.some(
+            (ent) =>
+              participantIdSet.has(ent) ||
+              allowedSceneFactIdsForContext.has(ent) ||
+              sceneTouchedItems.has(ent) ||
+              sceneTouchedFacts.has(ent),
+          );
+        if (overlapsScene || (isLastSceneOfEp && finale)) {
+          const scenesOpen =
+            s.originSceneIndex >= 0
+              ? s.priorScenesOpen + Math.max(0, sceneIdx - s.originSceneIndex)
+              : s.priorScenesOpen + sceneIdx + 1;
+          sceneOpenSetups.push({
+            id: s.id,
+            originScene: s.originScene,
+            description: s.description,
+            scenesOpen,
+            involving: [...s.involving],
+          });
+        }
+      }
+
       const scnId = computeAuditItemId(
         "scene",
         {
@@ -2176,6 +2426,9 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           dialogueSummary,
           recentOverrides: sceneRecentOverrides,
           allows: sceneAllows,
+          ...(participantBeliefs.length > 0 ? { participantBeliefs } : {}),
+          ...(sceneRelationHistory.length > 0 ? { relationHistory: sceneRelationHistory } : {}),
+          ...(sceneOpenSetups.length > 0 ? { openSetups: sceneOpenSetups } : {}),
           relevantFacts: sceneLiveFacts,
         },
         occurrenceCounts,
@@ -2195,6 +2448,9 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
         dialogueSummary,
         recentOverrides: sceneRecentOverrides,
         allows: sceneAllows,
+        ...(participantBeliefs.length > 0 ? { participantBeliefs } : {}),
+        ...(sceneRelationHistory.length > 0 ? { relationHistory: sceneRelationHistory } : {}),
+        ...(sceneOpenSetups.length > 0 ? { openSetups: sceneOpenSetups } : {}),
         relevantFacts: sceneLiveFacts,
         suggestedPrompt: buildScenePrompt({
           scene: scene.name,
@@ -2207,6 +2463,9 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
           dialogueSummary,
           recentOverrides: sceneRecentOverrides,
           allows: sceneAllows,
+          ...(participantBeliefs.length > 0 ? { participantBeliefs } : {}),
+          ...(sceneRelationHistory.length > 0 ? { relationHistory: sceneRelationHistory } : {}),
+          ...(sceneOpenSetups.length > 0 ? { openSetups: sceneOpenSetups } : {}),
           relevantFacts: sceneLiveFacts,
         }),
       };
@@ -2476,6 +2735,152 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
     }
   }
 
+  const serializedOpenSetups: SerializedOpenSetup[] = [];
+  for (const s of openSetups.values()) {
+    const scenesOpen =
+      s.originSceneIndex >= 0
+        ? s.priorScenesOpen + Math.max(0, lastMainSceneIdx - s.originSceneIndex)
+        : s.priorScenesOpen + program.scenes.length;
+    serializedOpenSetups.push({
+      id: s.id,
+      description: s.description,
+      originScene: s.originScene,
+      involving: [...s.involving],
+      scenesOpen,
+    });
+    diagnostics.push({
+      code: finale || strict ? "UnresolvedSetupError" : "UnresolvedSetupWarning",
+      severity: finale || strict ? "error" : "warning",
+      message: `Unresolved narrative setup '${s.id}' (opened in scene "${s.originScene}", open ${scenesOpen} scene(s)): ${s.description}`,
+      span: s.span,
+      hint: `Add \`payoff ${s.id}\` in a later scene (or in a continuing episode before running with --finale).`,
+    });
+  }
+
+  const serializedRelationHistory: Record<string, RelationHistoryEntry[]> = {};
+  for (const [k, entries] of relationHistory.entries()) {
+    if (entries.length > 0) {
+      setOwn(serializedRelationHistory, k, entries.map((e) => ({ ...e })));
+    }
+  }
+
+  if (options?.lint) {
+    const readWorldVars = new Set<string>();
+    const readFacts = new Set<string>();
+    const readItems = new Set<string>();
+    const writtenWorldVars = new Set<string>();
+    const touchedItems = new Set<string>();
+    const learnedFacts = new Set<string>();
+
+    const collectRefsFromExpr = (expr: Expr | null | undefined): void => {
+      if (!expr) return;
+      const idents = new Set<string>();
+      const wVars = new Set<string>();
+      collectExprRefs(expr, idents, wVars, program.predicates);
+      for (const w of wVars) readWorldVars.add(w);
+      for (const id of idents) {
+        if (hasOwn(program.facts, id)) readFacts.add(id);
+        if (hasOwn(program.itemMeta, id)) readItems.add(id);
+      }
+    };
+
+    for (const law of program.laws) collectRefsFromExpr(law.rule);
+    for (const f of Object.values(program.facts)) {
+      if (f.isDerived) collectRefsFromExpr(f.truthExpr);
+    }
+    for (const sc of program.scenes) {
+      for (const st of sc.statements) {
+        switch (st.kind) {
+          case "RequiresStmt":
+            collectRefsFromExpr(st.expr);
+            break;
+          case "SetStmt":
+            collectRefsFromExpr(st.value);
+            if (st.target.object.name === "world") writtenWorldVars.add(st.target.field.name);
+            else if (hasOwn(program.itemMeta, st.target.object.name)) touchedItems.add(st.target.object.name);
+            break;
+          case "BatchSetStmt":
+            collectRefsFromExpr(st.value);
+            for (const o of st.objects) {
+              if (hasOwn(program.itemMeta, o.name)) touchedItems.add(o.name);
+            }
+            break;
+          case "TransferStmt":
+          case "DestroyStmt":
+            touchedItems.add(st.item.name);
+            break;
+          case "LearnStmt":
+            learnedFacts.add(st.fact.name);
+            break;
+          case "ObserveStmt":
+            learnedFacts.add(st.fact.name);
+            if (st.target && hasOwn(program.itemMeta, st.target.name)) readItems.add(st.target.name);
+            break;
+          case "DeceiveStmt":
+            learnedFacts.add(st.fact.name);
+            break;
+          case "InferStmt":
+            readFacts.add(st.fact.name);
+            break;
+          case "BroadcastStmt":
+            learnedFacts.add(st.fact.name);
+            break;
+          case "DialogueStmt":
+            if (st.through?.kind === "entity" && hasOwn(program.itemMeta, st.through.target.name)) {
+              readItems.add(st.through.target.name);
+            }
+            break;
+          case "SetupStmt":
+            for (const inv of st.involving ?? []) {
+              if (hasOwn(program.itemMeta, inv.name)) readItems.add(inv.name);
+              if (hasOwn(program.facts, inv.name)) readFacts.add(inv.name);
+            }
+            break;
+          default:
+            break;
+        }
+      }
+    }
+
+    for (const wVar of writtenWorldVars) {
+      if (!readWorldVars.has(wVar)) {
+        diagnostics.push({
+          code: "UnusedEntityLintWarning",
+          severity: "warning",
+          message: `World variable 'world.${wVar}' is written in scenes but never read by any 'requires', law, or derived fact.`,
+          span: cpSyntheticSpan,
+          hint: `Reference 'world.${wVar}' in a rule/precondition or remove it if unused.`,
+        });
+      }
+    }
+    for (const f of Object.values(program.facts)) {
+      if (f.isEvent && !readFacts.has(f.id) && !learnedFacts.has(f.id)) {
+        diagnostics.push({
+          code: "UnusedEntityLintWarning",
+          severity: "warning",
+          message: `Event fact '${f.id}' is never learned, observed, deceived, or checked in any law/'requires'.`,
+          span: f.span,
+        });
+      }
+    }
+    for (const item of Object.values(program.itemMeta)) {
+      const hasNarrativeHook =
+        (item.keywords && item.keywords.length > 0) || item.secret !== false;
+      if (
+        hasNarrativeHook &&
+        !touchedItems.has(item.id) &&
+        !readItems.has(item.id)
+      ) {
+        diagnostics.push({
+          code: "UnusedEntityLintWarning",
+          severity: "warning",
+          message: `Item '${item.id}' declares narrative metadata (keywords/secret) but is never transferred, destroyed, mutated, or checked.`,
+          span: cpSyntheticSpan,
+        });
+      }
+    }
+  }
+
   const finalState: KanonStateCheckpoint = {
     schemaVersion: STATE_CHECKPOINT_SCHEMA_VERSION,
     sourceFile: program.file,
@@ -2490,6 +2895,10 @@ export function execute(program: CheckedProgram, options?: ExecuteOptions): Exec
       .map((r) => ({ ...r.summary })),
     vacuityFired: finalVacuityFired,
     openSeriesObligations: [...openSeriesObligationsMap.values()],
+    ...(serializedOpenSetups.length > 0 ? { openSetups: serializedOpenSetups } : {}),
+    ...(Object.keys(serializedRelationHistory).length > 0
+      ? { relationHistory: serializedRelationHistory }
+      : {}),
     activeCheckpoints: serializedCheckpoints,
     ...(ephemeralLocationList.length > 0 ? { ephemeralLocations: ephemeralLocationList } : {}),
   };

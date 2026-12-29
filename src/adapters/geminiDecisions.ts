@@ -17,6 +17,7 @@ import {
   estimateRequestTokens,
   parseApiKeys,
   parseRetryDelayMs,
+  type ProviderLogEvent,
   RateLimitedKeyPool,
   redactSecrets,
 } from "./keyPool.js";
@@ -109,6 +110,7 @@ export interface GeminiDecisionsProviderOptions {
   failThreshold?: number;
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
+  onEvent?: (event: ProviderLogEvent) => void;
 }
 
 const KNOWN_MASK_RE = /^.+ \(known to speaker as .+\)$/;
@@ -338,7 +340,7 @@ export function buildDecisionsRequestWithMaps(
     questions["verdict"] = {
       type: "choice",
       instructions:
-        `Audit the scene strictly for genuine plot holes and causality breaks (NOT trivial CinemaSins nitpicks). Use the chronological scene step log (including intra-scene round-trip movements and 'action' descriptions) to trace what actually happened in order. Routine everyday travel (going home, to school, work, hospital, or a store) is PASS.${timelineNote} Flag WARN/FAIL for: (1) idiot_plot: a character has an explicit goal plus immediate means/power/opportunity and inexplicably fails to act; (2) unexplained_arrival: a character suddenly arrives at a critical/secret/remote location with no prior knowledge or cause; (3) convenient_coincidence: blatant Deus ex Machina or unearned rescue/outcome without prior setup; (4) unexplained_shift: abrupt death, alliance flip, major state change, or an 'action' that contradicts declared character/item state (e.g. firing a weapon while armed=false or using an item they do not possess); or (5) an ungrounded author 'allow' excuse.`,
+        `Audit the scene strictly for genuine plot holes and causality breaks (NOT trivial CinemaSins nitpicks). Use the chronological scene step log (including intra-scene round-trip movements and 'action' descriptions), participant 2nd-order beliefs, relation history, and open unresolved setups to trace what actually happened in order. Routine everyday travel (going home, to school, work, hospital, or a store) is PASS.${timelineNote} Flag WARN/FAIL for: (1) idiot_plot: a character has an explicit goal plus immediate means/power/opportunity and inexplicably fails to act; (2) unexplained_arrival: a character suddenly arrives at a critical/secret/remote location with no prior knowledge or cause; (3) convenient_coincidence: blatant Deus ex Machina or unearned rescue/outcome without prior setup; (4) unexplained_shift: abrupt death, alliance flip, major state/relation change contradicting recent relation history, or an 'action' that contradicts declared character/item state (e.g. firing a weapon while armed=false or using an item they do not possess); or (5) an ungrounded author 'allow' excuse.`,
       criteria: {
         PASS: "Scene transitions, actions, arrivals, and character decisions are causally coherent and consistent with declared state (routine everyday movements between normal locations are PASS).",
         WARN: "Minor causality gap, slightly abrupt transition, or borderline justification worth author review.",
@@ -416,7 +418,7 @@ export function buildDecisionsRequestWithMaps(
     questions["verdict"] = {
       type: "choice",
       instructions:
-        "Evaluate ONLY the target Dialogue line itself against speaker knowledge, persona masks, bio, goal, item ownership, Item states (custom) (e.g. sealed/tampered), monitored/nearby characters, Prior actions & dialogue, and scene state. Do NOT penalize this dialogue line for prior canon overrides listed as context.",
+        "Evaluate ONLY the target Dialogue line itself against speaker knowledge, 2nd-order beliefs (what speaker thinks others know), speaker relations (and their last change), factions/resources, persona masks, bio, goal, item ownership, Item states (custom) (e.g. sealed/tampered), monitored/nearby characters, Prior actions & dialogue, and scene state. Do NOT penalize this dialogue line for prior canon overrides listed as context.",
       criteria: {
         PASS: "The target dialogue line itself is consistent with speaker knowledge, item states, prior actions, bio/goal/traits, and scene state.",
         WARN: "The target dialogue line has minor ambiguity or borderline tension worth author review.",
@@ -453,12 +455,12 @@ export function buildDecisionsRequestWithMaps(
     questions["has_epistemic_leak"] = {
       type: "noul",
       instructions:
-        "Does the target Dialogue line itself reveal or rely on information that the speaker is marked Unaware of?",
+        "Does the target Dialogue line itself reveal or rely on information that the speaker is marked Unaware of, or contradict the speaker's 2nd-order beliefs about what listeners know?",
     };
     questions["is_out_of_character"] = {
       type: "noul",
       instructions:
-        "Does the target Dialogue line contradict the speaker's bio, goal, traits, or current state?",
+        "Does the target Dialogue line contradict the speaker's bio, goal, traits, current state, or recent relation history with the characters present?",
     };
     if (hasOocAllows) {
       questions["is_grounded_in_canon"] = {
@@ -845,6 +847,7 @@ export class GeminiDecisionsProvider implements AuditProvider {
   private readonly fetchImpl: typeof fetch;
   private readonly sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly useJitter: boolean;
+  private readonly onEvent?: (event: ProviderLogEvent) => void;
 
   constructor(options: GeminiDecisionsProviderOptions) {
     let virtualNowMs = Date.now();
@@ -871,6 +874,7 @@ export class GeminiDecisionsProvider implements AuditProvider {
         ...(options.tpmLimit !== undefined ? { tpmPerKey: options.tpmLimit } : {}),
         ...(customSleep ? { nowMs: () => virtualNowMs } : {}),
         sleepImpl: trackedSleep,
+        ...(options.onEvent ? { onEvent: options.onEvent } : {}),
       });
     }
     this.model = options.model?.trim() || DEFAULT_DECISIONS_MODEL;
@@ -883,6 +887,7 @@ export class GeminiDecisionsProvider implements AuditProvider {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.useJitter = customSleep === undefined;
     this.sleepImpl = trackedSleep;
+    if (options.onEvent) this.onEvent = options.onEvent;
   }
 
   async auditItem(
@@ -979,6 +984,13 @@ export class GeminiDecisionsProvider implements AuditProvider {
             const expDelay = this.initialRetryDelayMs * 2 ** Math.min(attempt, 6);
             const jitter = this.useJitter ? Math.floor(Math.random() * 250) : 0;
             const delayMs = parsedDelay !== null ? parsedDelay : expDelay + jitter;
+            this.onEvent?.({
+              type: "retry",
+              attempt: attempt + 1,
+              maxAttempts,
+              delayMs,
+              reason: `HTTP ${response.status}`,
+            });
             await this.sleepImpl(delayMs, outerSignal);
             continue;
           }
@@ -1005,7 +1017,16 @@ export class GeminiDecisionsProvider implements AuditProvider {
             lastError = timeoutErr;
             const expDelay = this.initialRetryDelayMs * 2 ** Math.min(attempt, 6);
             const jitter = this.useJitter ? Math.floor(Math.random() * 250) : 0;
-            await this.sleepImpl(expDelay + jitter, outerSignal);
+            const delayMs = expDelay + jitter;
+            this.onEvent?.({ type: "timeout", attempt: attempt + 1, timeoutMs: this.timeoutMs });
+            this.onEvent?.({
+              type: "retry",
+              attempt: attempt + 1,
+              maxAttempts,
+              delayMs,
+              reason: "timeout",
+            });
+            await this.sleepImpl(delayMs, outerSignal);
             continue;
           }
           throw timeoutErr;
@@ -1027,7 +1048,15 @@ export class GeminiDecisionsProvider implements AuditProvider {
           lastError = safeErr;
           const expDelay = this.initialRetryDelayMs * 2 ** Math.min(attempt, 6);
           const jitter = this.useJitter ? Math.floor(Math.random() * 250) : 0;
-          await this.sleepImpl(expDelay + jitter, outerSignal);
+          const delayMs = expDelay + jitter;
+          this.onEvent?.({
+            type: "retry",
+            attempt: attempt + 1,
+            maxAttempts,
+            delayMs,
+            reason: safeErr.message,
+          });
+          await this.sleepImpl(delayMs, outerSignal);
           continue;
         }
         throw safeErr;

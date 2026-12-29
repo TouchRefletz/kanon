@@ -83,6 +83,10 @@ export function executeCoreStmt(
     moveCharactersWithAttachments,
     checkUnmaskLaws,
     checkStepLaws,
+    openSetups,
+    paidOffSetups,
+    relationHistory,
+    recordRelationChange,
   } = ctx;
 
   switch (stmt.kind) {
@@ -865,6 +869,11 @@ export function executeCoreStmt(
             appliedOverridesLength: appliedOverrideRecords.length,
             mainSnapshotsLength: mainSnapshots.length,
             mainSceneEntriesLength: mainSceneEntries.length,
+            openSetups: new Map(openSetups),
+            paidOffSetups: new Set(paidOffSetups),
+            relationHistory: new Map(
+              [...relationHistory.entries()].map(([k, v]) => [k, [...v]]),
+            ),
           });
           sceneStepLog.push(`[checkpoint] ${label}`);
           break;
@@ -935,6 +944,18 @@ export function executeCoreStmt(
           for (const [k, v] of cp.factLatches.entries()) sceneFactLatches.set(k, v);
           sceneOnceLatches.clear();
           for (const [k, v] of cp.onceLatches.entries()) sceneOnceLatches.set(k, v);
+          if (cp.openSetups) {
+            openSetups.clear();
+            for (const [k, v] of cp.openSetups.entries()) openSetups.set(k, v);
+          }
+          if (cp.paidOffSetups) {
+            paidOffSetups.clear();
+            for (const k of cp.paidOffSetups.values()) paidOffSetups.add(k);
+          }
+          if (cp.relationHistory) {
+            relationHistory.clear();
+            for (const [k, v] of cp.relationHistory.entries()) relationHistory.set(k, [...v]);
+          }
 
           // Prune future checkpoints created after the target checkpoint
           for (const existingLabel of [...activeCheckpoints.keys()]) {
@@ -1447,6 +1468,9 @@ export function executeCoreStmt(
             itemOwnership,
             itemStates,
             itemsAtLine: cloneSnapshot(currSnap, scene.name).items,
+            ...(currSnap.relations ? { relationsAtLine: cloneSnapshot(currSnap, scene.name).relations } : {}),
+            ...(currSnap.factions ? { factionsAtLine: cloneSnapshot(currSnap, scene.name).factions } : {}),
+            ...(currSnap.resources ? { resourcesAtLine: cloneSnapshot(currSnap, scene.name).resources } : {}),
             sceneDialogueHistory: maskedHistory,
             ...(maskedSceneEvents ? { sceneEvents: maskedSceneEvents } : {}),
             text: stmt.text,
@@ -1490,14 +1514,84 @@ export function executeCoreStmt(
             setOwn(currSnap.relations, relInfo.id, relMap);
           }
           const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : null;
-          setOwn(relMap, `${stmt.from.name}->${stmt.to.name}`, val as RuntimeValue);
-          if (relInfo.symmetric) {
-            setOwn(relMap, `${stmt.to.name}->${stmt.from.name}`, val as RuntimeValue);
+          const pairFwd = `${stmt.from.name}->${stmt.to.name}`;
+          const prevFwd = getOwn(relMap, pairFwd) ?? relInfo.defaultValue;
+          setOwn(relMap, pairFwd, val as RuntimeValue);
+          recordRelationChange(relInfo.id, pairFwd, prevFwd, val as RuntimeValue, scene.name);
+          if (relInfo.symmetric && stmt.to.name !== stmt.from.name) {
+            const pairRev = `${stmt.to.name}->${stmt.from.name}`;
+            const prevRev = getOwn(relMap, pairRev) ?? relInfo.defaultValue;
+            setOwn(relMap, pairRev, val as RuntimeValue);
+            recordRelationChange(relInfo.id, pairRev, prevRev, val as RuntimeValue, scene.name);
           }
-          recordBlame(`${relInfo.id}(${stmt.from.name}->${stmt.to.name})`, stmt.span, sceneIdx);
+          recordBlame(`${relInfo.id}(${pairFwd})`, stmt.span, sceneIdx);
           syncSceneFacts(stmt.span);
           sceneStepLog.push(`[set] ${relInfo.id}(${stmt.from.name}, ${stmt.to.name}) = ${JSON.stringify(val)}`);
           if (beforeStep) checkStepLaws(stmt.span, beforeStep);
+          break;
+        }
+        case "SetupStmt": {
+          const setupId = stmt.id.name;
+          if (openSetups.has(setupId)) {
+            if (isTargetScene) {
+              diagnostics.push({
+                code: "DuplicateSetupWarning",
+                severity: "warning",
+                message: `Setup '${setupId}' is already open in scene "${scene.name}".`,
+                span: stmt.span,
+                hint: `Close it with \`payoff ${setupId}\` before re-opening or use a distinct setup identifier.`,
+              });
+            }
+          } else {
+            const involving = stmt.involving ? stmt.involving.map((e) => e.name) : [];
+            openSetups.set(setupId, {
+              id: setupId,
+              description: stmt.description.value,
+              originScene: scene.name,
+              originSceneIndex: sceneIdx,
+              priorScenesOpen: 0,
+              involving,
+              span: stmt.span,
+            });
+            for (const ent of involving) {
+              if (hasOwn(program.facts, ent)) sceneTouchedFacts.add(ent);
+              else if (hasOwn(program.itemMeta, ent)) sceneTouchedItems.add(ent);
+              else if (hasOwn(program.characterMeta, ent)) activeCharacterIds.add(ent);
+            }
+            sceneStepLog.push(`[setup] ${setupId}: ${JSON.stringify(stmt.description.value)}`);
+          }
+          break;
+        }
+        case "PayoffStmt": {
+          const setupId = stmt.id.name;
+          if (openSetups.has(setupId)) {
+            const closed = openSetups.get(setupId)!;
+            openSetups.delete(setupId);
+            paidOffSetups.add(setupId);
+            for (const ent of closed.involving) {
+              if (hasOwn(program.facts, ent)) sceneTouchedFacts.add(ent);
+              else if (hasOwn(program.itemMeta, ent)) sceneTouchedItems.add(ent);
+              else if (hasOwn(program.characterMeta, ent)) activeCharacterIds.add(ent);
+            }
+            sceneStepLog.push(`[payoff] ${setupId}`);
+          } else if (paidOffSetups.has(setupId)) {
+            if (isTargetScene) {
+              diagnostics.push({
+                code: "DuplicatePayoffWarning",
+                severity: "warning",
+                message: `Setup '${setupId}' was already paid off before scene "${scene.name}".`,
+                span: stmt.span,
+              });
+            }
+          } else {
+            diagnostics.push({
+              code: "UndefinedSetupError",
+              severity: "error",
+              message: `Cannot pay off undefined setup '${setupId}' in scene "${scene.name}".`,
+              span: stmt.span,
+              hint: `Declare \`setup ${setupId} "..."\` in an earlier scene (or inherit it via checkpoint/continues).`,
+            });
+          }
           break;
         }
         case "JoinFactionStmt": {

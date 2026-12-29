@@ -54,6 +54,8 @@ export interface AuditRunOptions {
     completed: number,
     total: number,
   ) => void;
+  /** When true, do not reject receipts whose JSON keys appear out of SKEPTICAL_SCHEMA_FIELD_ORDER. */
+  relaxedFieldOrder?: boolean;
   /** Optional AbortSignal (e.g. Ctrl+C) to stop scheduling new provider calls while keeping partial results. */
   signal?: AbortSignal;
 }
@@ -271,7 +273,9 @@ export class AuditRunner {
           continue;
         }
 
-        const verified = verifyAuditReceipt(item, raw, { enforceFieldOrder: true });
+        const verified = verifyAuditReceipt(item, raw, {
+          enforceFieldOrder: !options?.relaxedFieldOrder,
+        });
         if (!verified.ok) {
           unreliable += 1;
           finishItem(idx, {
@@ -401,5 +405,27 @@ export class MockAuditProvider implements AuditProvider {
   ): Promise<string | unknown> {
     this.calls.push({ itemId: item.id, promptVersion });
     return await this.responder(item, promptVersion, signal);
+  }
+}
+
+/**
+ * AuditProvider backed by pre-generated results imported from an external LLM/agent.
+ * Every receipt still passes through verifyAuditReceipt (auditCage).
+ */
+export class ExternalResultsAuditProvider implements AuditProvider {
+  readonly name = "external";
+  readonly model: string;
+  private readonly resultsById: ReadonlyMap<string, unknown>;
+
+  constructor(resultsById: ReadonlyMap<string, unknown>, model = "external-llm") {
+    this.resultsById = resultsById;
+    this.model = model;
+  }
+
+  async auditItem(item: AuditItem): Promise<unknown> {
+    if (!this.resultsById.has(item.id)) {
+      throw new Error(`No imported result found for audit item '${item.id}'.`);
+    }
+    return this.resultsById.get(item.id);
   }
 }

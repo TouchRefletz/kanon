@@ -277,6 +277,7 @@ Model what one character **thinks another character knows or believes** (bluffs,
 | **Assume / Unmask** | `assume <Char> as <Persona>` / `unmask <Char>` | Switches into or drops a masked persona. |
 | **Checkpoint / Rewind** | `checkpoint <Label>` / `rewind <Label> [keeping knowledge of all \| [C1, ...]]` | Snapshots and restores world state (time loops, resets). |
 | **Override** | `override [permanent] <Law> because "<reason>"` | Suspends a `law` intentionally and queues the reason for semantic audit. |
+| **Setup / Payoff** | `setup <Id> "<desc>" [involving [...]]` / `payoff <Id>` | Tracks Chekhov's-gun obligations across scenes & checkpoints (errors under `--finale`/`--strict` if unresolved). |
 | **Allow** | `allow <category> because "<reason>"` | Waives a soft audit finding in the scene (`idiot_plot`, `unexplained_arrival`, `convenient_coincidence`, `unexplained_shift`, `ooc`). |
 | **Action** | `action [<Actor>:] "<text>"` | Logs non-dialogue narrative beats into the execution timeline and Fountain export. |
 | **Dialogue** | `dialogue <Speaker> [through <Vessel \| "<ch>">]: "<line>"` | Enforces living speaker (`DeadSpeakerError`); audits mediated lines under the **real** speaker. |

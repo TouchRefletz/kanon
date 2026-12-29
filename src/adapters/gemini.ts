@@ -6,6 +6,7 @@ import {
   estimateRequestTokens,
   parseApiKeys,
   parseRetryDelayMs,
+  type ProviderLogEvent,
   RateLimitedKeyPool,
   redactSecrets,
 } from "./keyPool.js";
@@ -37,6 +38,7 @@ export interface GeminiAuditProviderOptions {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
+  onEvent?: (event: ProviderLogEvent) => void;
 }
 
 /**
@@ -87,6 +89,7 @@ export class GeminiAuditProvider implements AuditProvider {
   private readonly fetchImpl: typeof fetch;
   private readonly sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly useJitter: boolean;
+  private readonly onEvent?: (event: ProviderLogEvent) => void;
 
   constructor(options: GeminiAuditProviderOptions) {
     let virtualNowMs = Date.now();
@@ -113,6 +116,7 @@ export class GeminiAuditProvider implements AuditProvider {
         ...(options.tpmLimit !== undefined ? { tpmPerKey: options.tpmLimit } : {}),
         ...(customSleep ? { nowMs: () => virtualNowMs } : {}),
         sleepImpl: trackedSleep,
+        ...(options.onEvent ? { onEvent: options.onEvent } : {}),
       });
     }
     this.model = (options.model?.trim() || DEFAULT_GEMINI_MODEL);
@@ -123,6 +127,7 @@ export class GeminiAuditProvider implements AuditProvider {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.useJitter = customSleep === undefined;
     this.sleepImpl = trackedSleep;
+    if (options.onEvent) this.onEvent = options.onEvent;
   }
 
   async auditItem(
@@ -130,21 +135,40 @@ export class GeminiAuditProvider implements AuditProvider {
     _promptVersion: string,
     outerSignal?: AbortSignal,
   ): Promise<string> {
+    const res = await this.completeJson(
+      GEMINI_SYSTEM_INSTRUCTION,
+      item.suggestedPrompt,
+      buildGeminiResponseSchema(),
+      outerSignal,
+    );
+    return res.text;
+  }
+
+  /**
+   * Sends a structured JSON completion request reusing key rotation, retries, and logging.
+   * Used by both `kanon audit --provider generate` and `kanon verify-source --provider generate`.
+   */
+  async completeJson(
+    systemInstruction: string,
+    userPrompt: string,
+    responseSchema?: Record<string, unknown>,
+    outerSignal?: AbortSignal,
+  ): Promise<{ text: string; totalTokens?: number }> {
     const endpoint = `${this.baseUrl}/models/${encodeURIComponent(this.model)}:generateContent`;
     const bodyJson = JSON.stringify({
       systemInstruction: {
-        parts: [{ text: GEMINI_SYSTEM_INSTRUCTION }],
+        parts: [{ text: systemInstruction }],
       },
       contents: [
         {
           role: "user",
-          parts: [{ text: item.suggestedPrompt }],
+          parts: [{ text: userPrompt }],
         },
       ],
       generationConfig: {
         temperature: 0,
         responseMimeType: "application/json",
-        responseSchema: buildGeminiResponseSchema(),
+        ...(responseSchema ? { responseSchema } : {}),
       },
     });
     const estTokens = estimateRequestTokens(bodyJson);
@@ -216,6 +240,13 @@ export class GeminiAuditProvider implements AuditProvider {
             const expDelay = this.initialRetryDelayMs * 2 ** Math.min(attempt, 6);
             const jitter = this.useJitter ? Math.floor(Math.random() * 250) : 0;
             const delayMs = parsedDelay !== null ? parsedDelay : expDelay + jitter;
+            this.onEvent?.({
+              type: "retry",
+              attempt: attempt + 1,
+              maxAttempts,
+              delayMs,
+              reason: `HTTP ${response.status}`,
+            });
             await this.sleepImpl(delayMs, outerSignal);
             continue;
           }
@@ -257,7 +288,12 @@ export class GeminiAuditProvider implements AuditProvider {
         }
 
         this.keyPool.reportSuccess(lease.keyIndex);
-        return text;
+        return {
+          text,
+          ...(parsed.usageMetadata?.totalTokenCount !== undefined
+            ? { totalTokens: parsed.usageMetadata.totalTokenCount }
+            : {}),
+        };
       } catch (err) {
         if (outerSignal?.aborted) {
           lease.cancel();
@@ -270,7 +306,16 @@ export class GeminiAuditProvider implements AuditProvider {
             lastError = timeoutErr;
             const expDelay = this.initialRetryDelayMs * 2 ** Math.min(attempt, 6);
             const jitter = this.useJitter ? Math.floor(Math.random() * 250) : 0;
-            await this.sleepImpl(expDelay + jitter, outerSignal);
+            const delayMs = expDelay + jitter;
+            this.onEvent?.({ type: "timeout", attempt: attempt + 1, timeoutMs: this.timeoutMs });
+            this.onEvent?.({
+              type: "retry",
+              attempt: attempt + 1,
+              maxAttempts,
+              delayMs,
+              reason: "timeout",
+            });
+            await this.sleepImpl(delayMs, outerSignal);
             continue;
           }
           throw timeoutErr;
@@ -301,7 +346,15 @@ export class GeminiAuditProvider implements AuditProvider {
           lastError = safeErr;
           const expDelay = this.initialRetryDelayMs * 2 ** Math.min(attempt, 6);
           const jitter = this.useJitter ? Math.floor(Math.random() * 250) : 0;
-          await this.sleepImpl(expDelay + jitter, outerSignal);
+          const delayMs = expDelay + jitter;
+          this.onEvent?.({
+            type: "retry",
+            attempt: attempt + 1,
+            maxAttempts,
+            delayMs,
+            reason: safeErr.message,
+          });
+          await this.sleepImpl(delayMs, outerSignal);
           continue;
         }
         throw safeErr;

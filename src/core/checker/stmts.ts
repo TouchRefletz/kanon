@@ -1895,6 +1895,35 @@ export function validateScenes(
           }
           break;
         }
+        case "SetupStmt": {
+          if (stmt.description.value.trim().length === 0) {
+            diagnostics.push({
+              code: "MissingRequiredFieldError",
+              severity: "error",
+              message: `Setup '${stmt.id.name}' description cannot be empty.`,
+              span: stmt.description.span,
+            });
+          }
+          if (stmt.involving) {
+            for (const ent of stmt.involving) {
+              if (!symbols.has(ent.name)) {
+                const hint = suggestClosest(ent.name, [...symbols.keys()]);
+                diagnostics.push({
+                  code: "UndefinedSymbolError",
+                  severity: "error",
+                  message: `Undefined entity '${ent.name}' in 'setup ${stmt.id.name} ... involving [...]'.`,
+                  span: ent.span,
+                  ...(hint ? { hint } : {}),
+                });
+              }
+            }
+          }
+          break;
+        }
+        case "PayoffStmt": {
+          // Resolved dynamically at execution time so cross-episode/checkpoint setups work.
+          break;
+        }
         case "DialogueStmt": {
           const charSym = symbols.get(stmt.character.name);
           let resolvedSpeakerCharId: string | null = null;

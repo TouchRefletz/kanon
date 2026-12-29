@@ -284,6 +284,11 @@ export interface CheckedProgram {
   entityActiveFromScene?: EntityActiveFromScene;
 }
 
+export interface CheckOptions {
+  explicit?: boolean;
+  strict?: boolean;
+}
+
 export interface CheckResult {
   checked: CheckedProgram;
   diagnostics: Diagnostic[];

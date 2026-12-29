@@ -29,6 +29,20 @@ export interface SerializedSeriesObligation {
   bindings?: Record<string, RuntimeValue>;
 }
 
+export interface SerializedOpenSetup {
+  id: string;
+  description: string;
+  originScene: string;
+  involving: string[];
+  scenesOpen: number;
+}
+
+export interface RelationHistoryEntry {
+  scene: string;
+  before: RuntimeValue;
+  after: RuntimeValue;
+}
+
 export interface KanonStateCheckpoint {
   schemaVersion: typeof STATE_CHECKPOINT_SCHEMA_VERSION;
   sourceFile: string;
@@ -41,6 +55,8 @@ export interface KanonStateCheckpoint {
   recentOverrides: RecentOverrideSummary[];
   vacuityFired: string[];
   openSeriesObligations: SerializedSeriesObligation[];
+  openSetups?: SerializedOpenSetup[];
+  relationHistory?: Record<string, RelationHistoryEntry[]>;
   activeCheckpoints: Record<string, SerializedCheckpointMark>;
   ephemeralLocations?: string[];
 }
@@ -543,6 +559,81 @@ export function parseStateCheckpoint(raw: string): KanonStateCheckpoint {
     ephemeralLocations = [...rawEph];
   }
 
+  const rawSetups = getOwn(parsed, "openSetups");
+  let openSetups: SerializedOpenSetup[] | undefined;
+  if (rawSetups !== undefined) {
+    if (!Array.isArray(rawSetups)) {
+      throw new StateCheckpointError(
+        "Invalid state checkpoint: 'openSetups' must be an array.",
+      );
+    }
+    openSetups = [];
+    for (let i = 0; i < rawSetups.length; i++) {
+      const sRaw = rawSetups[i];
+      if (!isPlainObject(sRaw)) {
+        throw new StateCheckpointError(`Invalid state checkpoint: 'openSetups[${i}]' must be an object.`);
+      }
+      const id = getOwn(sRaw, "id");
+      const description = getOwn(sRaw, "description");
+      const originScene = getOwn(sRaw, "originScene");
+      const involving = getOwn(sRaw, "involving");
+      const scenesOpen = getOwn(sRaw, "scenesOpen");
+      if (typeof id !== "string" || typeof description !== "string" || typeof originScene !== "string") {
+        throw new StateCheckpointError(
+          `Invalid state checkpoint: 'openSetups[${i}]' requires string 'id', 'description', and 'originScene'.`,
+        );
+      }
+      if (!Array.isArray(involving) || !involving.every((x): x is string => typeof x === "string")) {
+        throw new StateCheckpointError(
+          `Invalid state checkpoint: 'openSetups[${i}].involving' must be an array of strings.`,
+        );
+      }
+      if (typeof scenesOpen !== "number" || !Number.isInteger(scenesOpen) || scenesOpen < 0) {
+        throw new StateCheckpointError(
+          `Invalid state checkpoint: 'openSetups[${i}].scenesOpen' must be a non-negative integer.`,
+        );
+      }
+      openSetups.push({ id, description, originScene, involving: [...involving], scenesOpen });
+    }
+  }
+
+  const rawRelHist = getOwn(parsed, "relationHistory");
+  let relationHistory: Record<string, RelationHistoryEntry[]> | undefined;
+  if (rawRelHist !== undefined) {
+    if (!isPlainObject(rawRelHist)) {
+      throw new StateCheckpointError(
+        "Invalid state checkpoint: 'relationHistory' must be an object.",
+      );
+    }
+    relationHistory = {};
+    for (const [key, arrRaw] of Object.entries(rawRelHist)) {
+      if (!Array.isArray(arrRaw)) {
+        throw new StateCheckpointError(
+          `Invalid state checkpoint: 'relationHistory.${key}' must be an array.`,
+        );
+      }
+      const entries: RelationHistoryEntry[] = [];
+      for (let i = 0; i < arrRaw.length; i++) {
+        const eRaw = arrRaw[i];
+        if (!isPlainObject(eRaw)) {
+          throw new StateCheckpointError(
+            `Invalid state checkpoint: 'relationHistory.${key}[${i}]' must be an object.`,
+          );
+        }
+        const scene = getOwn(eRaw, "scene");
+        const before = getOwn(eRaw, "before");
+        const after = getOwn(eRaw, "after");
+        if (typeof scene !== "string" || !isRuntimeValue(before) || !isRuntimeValue(after)) {
+          throw new StateCheckpointError(
+            `Invalid state checkpoint: 'relationHistory.${key}[${i}]' has invalid fields.`,
+          );
+        }
+        entries.push({ scene, before, after });
+      }
+      setOwn(relationHistory, key, entries);
+    }
+  }
+
   return {
     schemaVersion: STATE_CHECKPOINT_SCHEMA_VERSION,
     sourceFile,
@@ -555,6 +646,8 @@ export function parseStateCheckpoint(raw: string): KanonStateCheckpoint {
     recentOverrides,
     vacuityFired,
     openSeriesObligations,
+    ...(openSetups && openSetups.length > 0 ? { openSetups } : {}),
+    ...(relationHistory && Object.keys(relationHistory).length > 0 ? { relationHistory } : {}),
     activeCheckpoints,
     ...(ephemeralLocations && ephemeralLocations.length > 0 ? { ephemeralLocations } : {}),
   };
@@ -787,6 +880,16 @@ export function formatStateMarkdown(
     for (const ob of cp.openSeriesObligations) {
       const stepNote = ob.remainingSteps !== undefined ? ` (${ob.remainingSteps} scene(s) remaining)` : "";
       lines.push(`- \`${ob.lawId}\` (opened in ${JSON.stringify(ob.originScene)})${stepNote}`);
+    }
+    lines.push(``);
+  }
+
+  // Open narrative setups
+  if (cp.openSetups && cp.openSetups.length > 0) {
+    lines.push(`## Open Narrative Setups (${cp.openSetups.length})`);
+    for (const s of cp.openSetups) {
+      const inv = s.involving.length > 0 ? ` [${s.involving.join(", ")}]` : "";
+      lines.push(`- \`${s.id}\` (scene ${JSON.stringify(s.originScene)}, open ${s.scenesOpen} scene(s))${inv}: ${sanitizeMd(s.description)}`);
     }
     lines.push(``);
   }

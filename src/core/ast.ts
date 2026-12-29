@@ -210,6 +210,7 @@ export interface LawDecl {
   isAxiom: boolean;
   scope: LawScope;
   scopeSpan: Span | null;
+  explicitScope?: boolean;
   rule: Expr | null;
   ruleSource: string;
   description: { value: string; span: Span } | null;
@@ -337,6 +338,7 @@ export interface ObserveStmt {
   observer: IdentNode;
   fact: IdentNode;
   state?: IdentNode;
+  explicitState?: boolean;
   target?: IdentNode;
   via?: { value: string; span: Span };
   span: Span;
@@ -485,6 +487,20 @@ export interface DeceiveStmt {
   span: Span;
 }
 
+export interface SetupStmt {
+  kind: "SetupStmt";
+  id: IdentNode;
+  description: { value: string; span: Span };
+  involving?: IdentNode[];
+  span: Span;
+}
+
+export interface PayoffStmt {
+  kind: "PayoffStmt";
+  id: IdentNode;
+  span: Span;
+}
+
 export type SceneStmt =
   | RequiresStmt
   | SetStmt
@@ -500,6 +516,8 @@ export type SceneStmt =
   | LearnStmt
   | InferStmt
   | DeceiveStmt
+  | SetupStmt
+  | PayoffStmt
   | ObserveStmt
   | AttachStmt
   | DetachStmt

@@ -19,7 +19,13 @@ import {
   type DecisionsRequest,
   GeminiDecisionsProvider,
 } from "./adapters/geminiDecisions.js";
-import { parseApiKeys } from "./adapters/keyPool.js";
+import { parseApiKeys, type ProviderLogEvent } from "./adapters/keyPool.js";
+import {
+  DEFAULT_OPENAI_COMPAT_BASE_URL,
+  DEFAULT_OPENAI_COMPAT_MODEL,
+  isLocalhostUrl,
+  OpenAICompatAuditProvider,
+} from "./adapters/openaiCompat.js";
 import {
   type LockfileMode,
   readLockfileFromDisk,
@@ -33,20 +39,26 @@ import {
   writeVerifySourceCacheToDisk,
 } from "./audit/verifySourceCacheFs.js";
 import {
+  AUDIT_RECEIPT_JSON_SCHEMA,
   type AuditPayload,
   type AuditProvider,
   type AuditRunReport,
   AuditRunner,
   buildVerifySourceDecisionsRequest,
+  buildVerifySourceGenerativePrompt,
   compileKanon,
   dismissAuditItem,
   exportToFountain,
+  ExternalResultsAuditProvider,
+  extractAllowedFacts,
+  extractVisibleEntities,
   finalizeAuditPayload,
   finalizeVerifySourceSummary,
   formatDiagnosticAnsi,
   formatStateMarkdown,
   formatVerifySourceReportText,
   LockfileError,
+  parseVerifySourceGenerativeResponse,
   pruneLockfile,
   runVerifySourceLayer1,
   scoreVerifySourceDecisionsResponse,
@@ -81,11 +93,44 @@ function paint(text: string, color: string, useColor: boolean): string {
   return useColor ? `${color}${text}${ANSI.reset}` : text;
 }
 
+function formatDurationMs(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs - mins * 60);
+  return `${mins}m${String(rem).padStart(2, "0")}s`;
+}
+
+function formatProviderEvent(ev: ProviderLogEvent): string {
+  switch (ev.type) {
+    case "throttle_wait":
+      return `throttle (${ev.reason}) on key#${ev.keyIndex} — waiting ${formatDurationMs(ev.waitMs)}`;
+    case "rate_limit":
+      return ev.isDaily
+        ? `HTTP 429 daily quota exhausted on key#${ev.keyIndex}`
+        : `HTTP 429 on key#${ev.keyIndex} — cooldown ${formatDurationMs(ev.cooldownMs)}`;
+    case "key_retired":
+      return `key#${ev.keyIndex} retired (${ev.reason})`;
+    case "timeout":
+      return `request timed out after ${formatDurationMs(ev.timeoutMs)} (attempt ${ev.attempt})`;
+    case "retry":
+      return `retrying (${ev.attempt}/${ev.maxAttempts}) in ${formatDurationMs(ev.delayMs)} — ${ev.reason}`;
+  }
+}
+
+function getOpenAICompatApiKeys(): string[] {
+  return parseApiKeys(
+    process.env["OPENAI_API_KEYS"],
+    process.env["KANON_LLM_API_KEY"] ?? process.env["OPENAI_API_KEY"],
+  );
+}
+
 function printHelp(): void {
   console.log(`Kanon v${VERSION} — Narrative continuity verification language (.kn)
 
 Usage:
-  kanon check <file.kn | dir> [--json] [--no-color] [--finale] [--strict] [--from-state <path>] [--audit-scope <mode>]
+  kanon check <file.kn | dir> [--json] [--no-color] [--finale] [--strict] [--explicit] [--lint] [--verbose|-v] [--quiet|-q] [--from-state <path>] [--audit-scope <mode>]
   kanon state <file.kn> [--format md|json] [--out <path>] [--chars <a,b>] [--locations <x,y>] [--compact] [--from-state <path>] [--finale] [--no-color]
   kanon export <file.kn> [--format fountain] [--out <path>] [--title <text>] [--include-notes] [--from-state <path>] [--finale] [--strict] [--no-color]
   kanon audit <file.kn> [options]
@@ -109,8 +154,16 @@ Commands:
              --no-color               Disable ANSI colors
              --finale                 Enforce closure of open 'scope = series' temporal obligations
              --from-state <path>      Resume from a serialized kanon.state.v1 JSON checkpoint
-             --provider <mode>        decisions (default) | generate
-             --model <name>           Model name (default: ${DEFAULT_DECISIONS_MODEL} or ${DEFAULT_GEMINI_MODEL})
+             --provider <mode>        decisions (default) | generate | openai-compat
+             --base-url <url>         Base URL for openai-compat (default: ${DEFAULT_OPENAI_COMPAT_BASE_URL}, or KANON_LLM_BASE_URL/OPENAI_BASE_URL)
+             --model <name>           Model name (default: ${DEFAULT_DECISIONS_MODEL}, ${DEFAULT_GEMINI_MODEL}, or ${DEFAULT_OPENAI_COMPAT_MODEL})
+             --export-queue <path>    Export pending audit items as JSONL for any external LLM/agent ('-' for stdout; no API key required)
+             --import-results <path>  Import JSONL audit receipts from an external LLM/agent through auditCage into the lockfile
+             --relaxed-field-order    Allow JSON receipts whose keys appear outside SKEPTICAL_SCHEMA_FIELD_ORDER
+             --explicit               Warn on omitted explicit clauses (law scope, observe state/via, action actor, world set by)
+             --lint                   Run extra deterministic lints (write-only world vars, unused event facts/items)
+             --verbose, -v            Emit detailed live progress & provider retry/rate-limit logs to stderr
+             --quiet, -q              Suppress live progress logs on stderr
              --lock <path>            Explicit path to lockfile
              --lock-mode <mode>       auto (default) | per-file | legacy
              --refresh                Ignore cached receipts (keeps human dismissals)
@@ -134,7 +187,11 @@ Commands:
                   --strict                     Promote MissingSourceAnchor/UncoveredSourceCharacter/EphemeralLocationOccupied to errors
                   --strict-dialogue-coverage   Warn on individual omitted source dialogue lines
                   --scene <name>               Verify only the named scene
-                  --model <name>               Decisions model (default: ${DEFAULT_DECISIONS_MODEL})
+                  --provider <mode>            decisions (default) | generate | openai-compat
+                  --base-url <url>             Base URL for openai-compat (or KANON_LLM_BASE_URL/OPENAI_BASE_URL)
+                  --model <name>               Model name (default: ${DEFAULT_DECISIONS_MODEL}, ${DEFAULT_GEMINI_MODEL}, or ${DEFAULT_OPENAI_COMPAT_MODEL})
+                  --verbose, -v                Emit detailed live progress & provider retry logs to stderr
+                  --quiet, -q                  Suppress live progress logs on stderr
                   --cache <path>               Explicit path to .verify-source.lock
                   --refresh                    Ignore cached Layer 2 results
                   --concurrency <n>            Max parallel Layer 2 requests, 1..20 (default: 2)
@@ -863,6 +920,8 @@ async function main(): Promise<number> {
         "--source-format",
         "--scene",
         "--model",
+        "--provider",
+        "--base-url",
         "--cache",
         "--concurrency",
         "--tpm",
@@ -878,7 +937,9 @@ async function main(): Promise<number> {
     let strict = false;
     let strictDialogueCoverage = false;
     let sceneFilter: string | undefined;
-    let modelName = DEFAULT_DECISIONS_MODEL;
+    let vsProviderMode: "decisions" | "generate" | "openai-compat" = "decisions";
+    let vsBaseUrl: string | undefined;
+    let modelName: string | undefined;
     let explicitCache: string | undefined;
     let refresh = false;
     let concurrency = 2;
@@ -887,6 +948,8 @@ async function main(): Promise<number> {
     let fromStatePath: string | undefined;
     let outPath: string | undefined;
     let jsonFlag = false;
+    let verboseFlag = false;
+    let quietFlag = false;
     let noColorFlag = envNoColor;
     const positional: string[] = [];
 
@@ -920,8 +983,28 @@ async function main(): Promise<number> {
         refresh = true;
       } else if (arg === "--json") {
         jsonFlag = true;
+      } else if (arg === "--verbose" || arg === "-v") {
+        verboseFlag = true;
+      } else if (arg === "--quiet" || arg === "-q") {
+        quietFlag = true;
       } else if (arg === "--no-color") {
         noColorFlag = true;
+      } else if (arg === "--provider") {
+        const v = normRest[i + 1];
+        if (v !== "decisions" && v !== "generate" && v !== "openai-compat") {
+          console.error("error: '--provider' for 'verify-source' must be 'decisions', 'generate', or 'openai-compat'.");
+          return 1;
+        }
+        vsProviderMode = v;
+        i += 1;
+      } else if (arg === "--base-url") {
+        const v = normRest[i + 1];
+        if (!v || v.startsWith("-")) {
+          console.error("error: missing value for '--base-url'.");
+          return 1;
+        }
+        vsBaseUrl = v;
+        i += 1;
       } else if (arg === "--scene") {
         sceneFilter = normRest[i + 1];
         if (!sceneFilter || sceneFilter.startsWith("-")) {
@@ -1062,6 +1145,20 @@ async function main(): Promise<number> {
     );
     const report = l1.report;
 
+    const resolvedVsModel =
+      modelName ??
+      (vsProviderMode === "decisions"
+        ? DEFAULT_DECISIONS_MODEL
+        : vsProviderMode === "generate"
+          ? DEFAULT_GEMINI_MODEL
+          : DEFAULT_OPENAI_COMPAT_MODEL);
+    const resolvedVsBaseUrl =
+      vsBaseUrl ??
+      process.env["KANON_LLM_BASE_URL"] ??
+      process.env["OPENAI_BASE_URL"] ??
+      DEFAULT_OPENAI_COMPAT_BASE_URL;
+    const vsLogProgress = !quietFlag && (!jsonFlag || verboseFlag);
+
     if (dryRun) {
       for (const sc of report.scenes) {
         const meta = l1.sceneInputs.get(sc.scene);
@@ -1073,20 +1170,71 @@ async function main(): Promise<number> {
           knSceneSlice: meta.knSceneSlice,
           aliasesSummary: l1.aliasesSummary,
           hasJustifications: meta.hasJustifications,
-          model: modelName,
+          model: resolvedVsModel,
         });
       }
     } else if (!deterministicOnly) {
-      const apiKeys = parseApiKeys(
-        process.env["GEMINI_API_KEYS"],
-        process.env["GEMINI_API_KEY"],
-      );
-      if (apiKeys.length === 0) {
-        console.error(
-          "error: GEMINI_API_KEYS / GEMINI_API_KEY is not set.\n" +
-            "Set it to run Layer 2 semantic verification, or pass '--deterministic-only' / '--dry-run' to run offline.",
+      let vsRetryCount = 0;
+      const onVsEvent = (ev: ProviderLogEvent): void => {
+        if (ev.type === "retry" || ev.type === "rate_limit") vsRetryCount += 1;
+        if (vsLogProgress) {
+          process.stderr.write(`[verify-source] ${formatProviderEvent(ev)}\n`);
+        }
+      };
+
+      let decisionsProvider: GeminiDecisionsProvider | null = null;
+      let geminiGenProvider: GeminiAuditProvider | null = null;
+      let openAiProvider: OpenAICompatAuditProvider | null = null;
+      let vsKeyCount = 0;
+
+      if (vsProviderMode === "openai-compat") {
+        const oaiKeys = getOpenAICompatApiKeys();
+        if (oaiKeys.length === 0 && !isLocalhostUrl(resolvedVsBaseUrl)) {
+          console.error(
+            "error: KANON_LLM_API_KEY / OPENAI_API_KEY is not set for openai-compat provider.\n" +
+              "Set it, point '--base-url' to a localhost server (e.g. Ollama), or pass '--deterministic-only'.",
+          );
+          return 1;
+        }
+        vsKeyCount = oaiKeys.length;
+        openAiProvider = new OpenAICompatAuditProvider({
+          ...(oaiKeys.length > 0 ? { apiKeys: oaiKeys } : {}),
+          baseUrl: resolvedVsBaseUrl,
+          model: resolvedVsModel,
+          ...(tpmLimit !== undefined ? { tpmLimit } : {}),
+          ...(rpmLimit !== undefined ? { rpmLimit } : {}),
+          onEvent: onVsEvent,
+        });
+      } else {
+        const apiKeys = parseApiKeys(
+          process.env["GEMINI_API_KEYS"],
+          process.env["GEMINI_API_KEY"],
         );
-        return 1;
+        if (apiKeys.length === 0) {
+          console.error(
+            "error: GEMINI_API_KEYS / GEMINI_API_KEY is not set.\n" +
+              "Set it to run Layer 2 semantic verification, use '--provider openai-compat', or pass '--deterministic-only' / '--dry-run'.",
+          );
+          return 1;
+        }
+        vsKeyCount = apiKeys.length;
+        if (vsProviderMode === "decisions") {
+          decisionsProvider = new GeminiDecisionsProvider({
+            apiKeys,
+            model: resolvedVsModel,
+            ...(tpmLimit !== undefined ? { tpmLimit } : {}),
+            ...(rpmLimit !== undefined ? { rpmLimit } : {}),
+            onEvent: onVsEvent,
+          });
+        } else {
+          geminiGenProvider = new GeminiAuditProvider({
+            apiKeys,
+            model: resolvedVsModel,
+            ...(tpmLimit !== undefined ? { tpmLimit } : {}),
+            ...(rpmLimit !== undefined ? { rpmLimit } : {}),
+            onEvent: onVsEvent,
+          });
+        }
       }
 
       const cachePath = resolveVerifySourceCachePath(filePath, explicitCache);
@@ -1098,14 +1246,15 @@ async function main(): Promise<number> {
         return 1;
       }
 
-      const provider = new GeminiDecisionsProvider({
-        apiKeys,
-        model: modelName,
-        ...(tpmLimit !== undefined ? { tpmLimit } : {}),
-        ...(rpmLimit !== undefined ? { rpmLimit } : {}),
-      });
-
       const anchoredList = report.scenes.filter((s) => l1.sceneInputs.has(s.scene));
+      const vsStartMs = Date.now();
+      let vsDone = 0;
+      if (vsLogProgress) {
+        process.stderr.write(
+          `[verify-source] starting Layer 2: ${anchoredList.length} scene(s) | provider=${vsProviderMode} model=${resolvedVsModel} | concurrency=${concurrency} keys=${vsKeyCount}\n`,
+        );
+      }
+
       let nextIdx = 0;
       let cacheWriteQueue: Promise<void> = Promise.resolve();
       const workerCount = Math.min(concurrency, Math.max(1, anchoredList.length));
@@ -1117,39 +1266,67 @@ async function main(): Promise<number> {
           nextIdx += 1;
           const sc = anchoredList[idx]!;
           const meta = l1.sceneInputs.get(sc.scene)!;
+          const scStartMs = Date.now();
 
           if (!refresh) {
             const cached = cache.entries[meta.cacheId];
             if (
               cached &&
               cached.promptVersion === VERIFY_SOURCE_PROMPT_VERSION &&
-              cached.model === modelName
+              cached.model === resolvedVsModel
             ) {
               sc.layer2 = { ...cached.result, fromCache: true };
               report.summary.layer2CacheHits += 1;
               if (sc.layer2.verdict === "FAIL") sc.status = "FAIL";
               else if (sc.layer2.verdict === "WARN" && sc.status === "PASS") sc.status = "WARN";
+              vsDone += 1;
+              if (vsLogProgress) {
+                process.stderr.write(
+                  `[verify-source] [${vsDone}/${anchoredList.length}] Scene ${JSON.stringify(sc.scene)} -> ${sc.layer2.verdict} [cached]\n`,
+                );
+              }
               continue;
             }
           }
 
-          const req = buildVerifySourceDecisionsRequest({
-            scene: sc.scene,
-            sourceRange: meta.sourceRange,
-            sourceSlice: meta.sourceSlice,
-            knSceneSlice: meta.knSceneSlice,
-            aliasesSummary: l1.aliasesSummary,
-            hasJustifications: meta.hasJustifications,
-            model: modelName,
-          });
           report.summary.layer2Calls += 1;
           try {
-            const resp = await provider.runDecisionsRequest(req as unknown as DecisionsRequest);
-            const scored = scoreVerifySourceDecisionsResponse(
-              resp,
-              modelName,
-              meta.hasJustifications,
-            );
+            let scored;
+            if (decisionsProvider) {
+              const req = buildVerifySourceDecisionsRequest({
+                scene: sc.scene,
+                sourceRange: meta.sourceRange,
+                sourceSlice: meta.sourceSlice,
+                knSceneSlice: meta.knSceneSlice,
+                aliasesSummary: l1.aliasesSummary,
+                hasJustifications: meta.hasJustifications,
+                model: resolvedVsModel,
+              });
+              const resp = await decisionsProvider.runDecisionsRequest(req as unknown as DecisionsRequest);
+              scored = scoreVerifySourceDecisionsResponse(
+                resp,
+                resolvedVsModel,
+                meta.hasJustifications,
+              );
+            } else {
+              const prompt = buildVerifySourceGenerativePrompt({
+                scene: sc.scene,
+                sourceRange: meta.sourceRange,
+                sourceSlice: meta.sourceSlice,
+                knSceneSlice: meta.knSceneSlice,
+                aliasesSummary: l1.aliasesSummary,
+                hasJustifications: meta.hasJustifications,
+              });
+              const completion = openAiProvider
+                ? await openAiProvider.completeJson(prompt.systemInstruction, prompt.userPrompt)
+                : await geminiGenProvider!.completeJson(prompt.systemInstruction, prompt.userPrompt);
+              scored = parseVerifySourceGenerativeResponse(
+                completion.text,
+                resolvedVsModel,
+                meta.hasJustifications,
+                completion.totalTokens,
+              );
+            }
             sc.layer2 = { ...scored, fromCache: false };
             if (sc.layer2.verdict === "FAIL") sc.status = "FAIL";
             else if (sc.layer2.verdict === "WARN" && sc.status === "PASS") sc.status = "WARN";
@@ -1157,7 +1334,7 @@ async function main(): Promise<number> {
             cache.entries[meta.cacheId] = {
               cacheId: meta.cacheId,
               promptVersion: VERIFY_SOURCE_PROMPT_VERSION,
-              model: modelName,
+              model: resolvedVsModel,
               recordedAt: new Date().toISOString(),
               scene: sc.scene,
               result: scored,
@@ -1171,20 +1348,38 @@ async function main(): Promise<number> {
               }
             });
             await cacheWriteQueue;
+            vsDone += 1;
+            if (vsLogProgress) {
+              const tokTag = scored.usageTokens !== undefined ? `, ${scored.usageTokens} tok` : "";
+              process.stderr.write(
+                `[verify-source] [${vsDone}/${anchoredList.length}] Scene ${JSON.stringify(sc.scene)} -> ${scored.verdict} (${formatDurationMs(Date.now() - scStartMs)}${tokTag})\n`,
+              );
+            }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             sc.status = "FAIL";
             sc.layer1.issues.push({
               code: "Layer2ProviderError",
               severity: "error",
-              message: `Layer 2 Decisions API error: ${msg}`,
+              message: `Layer 2 provider error: ${msg}`,
             });
+            vsDone += 1;
+            if (vsLogProgress) {
+              process.stderr.write(
+                `[verify-source] [${vsDone}/${anchoredList.length}] Scene ${JSON.stringify(sc.scene)} -> ERROR (${msg})\n`,
+              );
+            }
           }
         }
       };
 
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
       await cacheWriteQueue;
+      if (vsLogProgress) {
+        process.stderr.write(
+          `[verify-source] done in ${formatDurationMs(Date.now() - vsStartMs)} | calls=${report.summary.layer2Calls} cached=${report.summary.layer2CacheHits} retries=${vsRetryCount}\n`,
+        );
+      }
     }
 
     finalizeVerifySourceSummary(report);
@@ -1377,7 +1572,15 @@ async function main(): Promise<number> {
   let onlyScenesFlag = false;
   let finaleFlag = false;
   let strictFlag = false;
-  let providerMode: "decisions" | "generate" = "decisions";
+  let explicitFlag = false;
+  let lintFlag = false;
+  let verboseFlag = false;
+  let quietFlag = false;
+  let relaxedFieldOrderFlag = false;
+  let exportQueuePath: string | undefined;
+  let importResultsPath: string | undefined;
+  let baseUrlFlag: string | undefined;
+  let providerMode: "decisions" | "generate" | "openai-compat" = "decisions";
   let modelName: string | undefined;
   let explicitLock: string | undefined;
   let lockMode: LockfileMode = "auto";
@@ -1398,6 +1601,10 @@ async function main(): Promise<number> {
       else if (arg === "--no-color") noColorFlag = true;
       else if (arg === "--finale") finaleFlag = true;
       else if (arg === "--strict") strictFlag = true;
+      else if (arg === "--explicit") explicitFlag = true;
+      else if (arg === "--lint") lintFlag = true;
+      else if (arg === "--verbose" || arg === "-v") verboseFlag = true;
+      else if (arg === "--quiet" || arg === "-q") quietFlag = true;
       else if (arg === "--from-state") {
         fromStatePath = normRest[i + 1];
         if (!fromStatePath || fromStatePath.startsWith("-")) {
@@ -1431,7 +1638,10 @@ async function main(): Promise<number> {
         "--rpm",
         "--lock-mode",
         "--provider",
+        "--base-url",
         "--model",
+        "--export-queue",
+        "--import-results",
         "--lock",
         "--scene",
         "--concurrency",
@@ -1447,7 +1657,34 @@ async function main(): Promise<number> {
       else if (arg === "--only-overrides") onlyOverridesFlag = true;
       else if (arg === "--only-scenes") onlyScenesFlag = true;
       else if (arg === "--finale") finaleFlag = true;
-      else if (arg === "--from-state") {
+      else if (arg === "--strict") strictFlag = true;
+      else if (arg === "--explicit") explicitFlag = true;
+      else if (arg === "--lint") lintFlag = true;
+      else if (arg === "--verbose" || arg === "-v") verboseFlag = true;
+      else if (arg === "--quiet" || arg === "-q") quietFlag = true;
+      else if (arg === "--relaxed-field-order") relaxedFieldOrderFlag = true;
+      else if (arg === "--export-queue") {
+        exportQueuePath = normRest[i + 1];
+        if (!exportQueuePath || (exportQueuePath.startsWith("-") && exportQueuePath !== "-")) {
+          console.error("error: missing value for '--export-queue'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--import-results") {
+        importResultsPath = normRest[i + 1];
+        if (!importResultsPath || importResultsPath.startsWith("-")) {
+          console.error("error: missing value for '--import-results'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--base-url") {
+        baseUrlFlag = normRest[i + 1];
+        if (!baseUrlFlag || baseUrlFlag.startsWith("-")) {
+          console.error("error: missing value for '--base-url'.");
+          return 1;
+        }
+        i += 1;
+      } else if (arg === "--from-state") {
         fromStatePath = normRest[i + 1];
         if (!fromStatePath || fromStatePath.startsWith("-")) {
           console.error("error: missing value for '--from-state'.");
@@ -1496,8 +1733,8 @@ async function main(): Promise<number> {
         i += 1;
       } else if (arg === "--provider") {
         const val = normRest[i + 1];
-        if (val !== "decisions" && val !== "generate") {
-          console.error("error: '--provider' must be 'decisions' or 'generate'.");
+        if (val !== "decisions" && val !== "generate" && val !== "openai-compat") {
+          console.error("error: '--provider' must be 'decisions', 'generate', or 'openai-compat'.");
           return 1;
         }
         providerMode = val;
@@ -1611,8 +1848,17 @@ async function main(): Promise<number> {
         resolver,
         finale: finaleFlag && isTerminalEpisode,
         strict: strictFlag,
+        explicit: explicitFlag,
+        lint: lintFlag,
         auditScope,
       });
+      if (verboseFlag && !quietFlag && res.timings) {
+        const t = res.timings;
+        const setups = res.finalState?.openSetups?.length ?? 0;
+        process.stderr.write(
+          `[check] ${relDisplay}: lex=${t.lexMs}ms parse=${t.parseMs}ms check=${t.checkMs}ms exec=${t.executeMs}ms total=${t.totalMs}ms | scenes=${res.summary.scenesExecuted} openSetups=${setups}\n`,
+        );
+      }
       totalErrors += res.summary.errors;
       totalWarnings += res.summary.warnings;
       totalScenes += res.summary.scenesExecuted;
@@ -1685,10 +1931,20 @@ async function main(): Promise<number> {
     resolver: createFsModuleResolver(),
     finale: finaleFlag,
     strict: strictFlag,
+    explicit: explicitFlag,
+    lint: lintFlag,
     auditScope,
     ...(initialState ? { initialState } : {}),
     ...(maxFacts !== undefined ? { maxAuditFacts: maxFacts } : {}),
   });
+  if (command === "check" && verboseFlag && !quietFlag && result.timings) {
+    const t = result.timings;
+    const laws = result.checked?.laws.length ?? 0;
+    const setups = result.finalState?.openSetups?.length ?? 0;
+    process.stderr.write(
+      `[check] ${basename(loaded.displayPath)}: lex=${t.lexMs}ms parse=${t.parseMs}ms check=${t.checkMs}ms exec=${t.executeMs}ms total=${t.totalMs}ms | scenes=${result.summary.scenesExecuted} snapshots=${result.snapshots.length} laws=${laws} openSetups=${setups}\n`,
+    );
+  }
   const useColor = !noColorFlag && !jsonFlag && Boolean(process.stdout.isTTY);
 
   if (command === "check") {
@@ -1837,15 +2093,8 @@ async function main(): Promise<number> {
     return 0;
   }
 
-  const apiKeys = parseApiKeys(
-    process.env["GEMINI_API_KEYS"],
-    process.env["GEMINI_API_KEY"],
-  );
-  if (apiKeys.length === 0) {
-    console.error(
-      "error: GEMINI_API_KEYS / GEMINI_API_KEY is not set.\n" +
-        "Set it in your environment to run live semantic auditing, or pass `--dry-run` to inspect the JSON payload offline.",
-    );
+  if (exportQueuePath && importResultsPath) {
+    console.error("error: '--export-queue' and '--import-results' cannot be used together.");
     return 1;
   }
 
@@ -1857,6 +2106,50 @@ async function main(): Promise<number> {
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`error: failed to read '${lockPath}': ${msg}`);
     return 1;
+  }
+
+  if (exportQueuePath) {
+    const pendingItems = filteredPayload.items.filter((item) => {
+      if (lockfile.dismissed[item.id]) return false;
+      if (!refreshFlag) {
+        const cached = lockfile.entries[item.id];
+        if (
+          cached &&
+          cached.id === item.id &&
+          cached.promptVersion === filteredPayload.promptVersion
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+    const lines = pendingItems.map((item) =>
+      JSON.stringify({
+        id: item.id,
+        kind: item.kind,
+        scene: item.scene,
+        promptVersion: filteredPayload.promptVersion,
+        suggestedPrompt: item.suggestedPrompt,
+        allowedFacts: [...extractAllowedFacts(item)].sort(),
+        allowedEntities: [...extractVisibleEntities(item)].sort(),
+        receiptSchema: AUDIT_RECEIPT_JSON_SCHEMA,
+      }),
+    );
+    const body = lines.length > 0 ? `${lines.join("\n")}\n` : "";
+    if (exportQueuePath === "-") {
+      process.stdout.write(body);
+    } else {
+      const absOut = resolve(exportQueuePath);
+      const outDir = dirname(absOut);
+      if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true });
+      writeFileSync(absOut, body, "utf8");
+    }
+    if (!quietFlag) {
+      process.stderr.write(
+        `[audit] exported ${pendingItems.length}/${filteredPayload.items.length} pending item(s) to ${exportQueuePath === "-" ? "stdout" : exportQueuePath.replace(/\\/g, "/")}\n`,
+      );
+    }
+    return 0;
   }
 
   if (pruneFlag && basename(lockPath).toLowerCase() === "kanon.lock") {
@@ -1871,24 +2164,160 @@ async function main(): Promise<number> {
     }
   }
 
-  const resolvedModel =
-    modelName ??
-    (providerMode === "decisions" ? DEFAULT_DECISIONS_MODEL : DEFAULT_GEMINI_MODEL);
+  const auditLogProgress = !quietFlag && (!jsonFlag || verboseFlag);
+  let retryCount = 0;
+  const onProviderEvent = (ev: ProviderLogEvent): void => {
+    if (ev.type === "retry" || ev.type === "rate_limit") retryCount += 1;
+    if (auditLogProgress) {
+      process.stderr.write(`[audit] ${formatProviderEvent(ev)}\n`);
+    }
+  };
 
-  const provider: AuditProvider =
-    providerMode === "decisions"
-      ? new GeminiDecisionsProvider({
-          apiKeys,
-          model: resolvedModel,
-          ...(tpmLimit !== undefined ? { tpmLimit } : {}),
-          ...(rpmLimit !== undefined ? { rpmLimit } : {}),
-        })
-      : new GeminiAuditProvider({
-          apiKeys,
-          model: resolvedModel,
-          ...(tpmLimit !== undefined ? { tpmLimit } : {}),
-          ...(rpmLimit !== undefined ? { rpmLimit } : {}),
-        });
+  let resolvedModel: string;
+  let provider: AuditProvider;
+  let runPayload: AuditPayload = filteredPayload;
+  let keyCount = 0;
+
+  if (importResultsPath) {
+    let rawLines: string;
+    try {
+      rawLines = readFileSync(importResultsPath, "utf8");
+    } catch (err) {
+      console.error(`error: could not read import file '${importResultsPath}': ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+    const importedMap = new Map<string, unknown>();
+    let lineNo = 0;
+    for (const line of rawLines.split(/\r?\n/)) {
+      lineNo += 1;
+      const trimmed = line.trim();
+      if (trimmed.length === 0) continue;
+      let parsedLine: unknown;
+      try {
+        parsedLine = JSON.parse(trimmed);
+      } catch (err) {
+        console.error(`error: invalid JSON on line ${lineNo} of '${importResultsPath}': ${err instanceof Error ? err.message : String(err)}`);
+        return 1;
+      }
+      if (!parsedLine || typeof parsedLine !== "object" || Array.isArray(parsedLine)) {
+        console.error(`error: line ${lineNo} of '${importResultsPath}' must be a JSON object with 'id' and 'receipt' (or 'raw').`);
+        return 1;
+      }
+      const obj = parsedLine as Record<string, unknown>;
+      const id = obj["id"];
+      if (typeof id !== "string" || id.trim().length === 0) {
+        console.error(`error: line ${lineNo} of '${importResultsPath}' is missing string field 'id'.`);
+        return 1;
+      }
+      const payloadVal = obj["receipt"] !== undefined ? obj["receipt"] : obj["raw"];
+      if (payloadVal === undefined) {
+        console.error(`error: line ${lineNo} of '${importResultsPath}' must contain 'receipt' or 'raw'.`);
+        return 1;
+      }
+      importedMap.set(id, payloadVal);
+    }
+
+    const matchedItems = filteredPayload.items.filter((it) => importedMap.has(it.id));
+    if (matchedItems.length === 0) {
+      console.error(
+        `error: none of the ${importedMap.size} imported result(s) matched any audit item in '${filePath}'.`,
+      );
+      return 1;
+    }
+    if (auditLogProgress && matchedItems.length < filteredPayload.items.length) {
+      process.stderr.write(
+        `[audit] importing ${matchedItems.length} of ${filteredPayload.items.length} item(s) (${filteredPayload.items.length - matchedItems.length} omitted from import file)\n`,
+      );
+    }
+    resolvedModel = modelName ?? "external-llm";
+    provider = new ExternalResultsAuditProvider(importedMap, resolvedModel);
+    runPayload = finalizeAuditPayload(filteredPayload.file, matchedItems);
+  } else if (providerMode === "openai-compat") {
+    const resolvedBaseUrl =
+      baseUrlFlag ??
+      process.env["KANON_LLM_BASE_URL"] ??
+      process.env["OPENAI_BASE_URL"] ??
+      DEFAULT_OPENAI_COMPAT_BASE_URL;
+    const oaiKeys = getOpenAICompatApiKeys();
+    if (oaiKeys.length === 0 && !isLocalhostUrl(resolvedBaseUrl)) {
+      console.error(
+        "error: KANON_LLM_API_KEY / OPENAI_API_KEY is not set for openai-compat provider.\n" +
+          "Set it, point '--base-url' to a localhost server (e.g. Ollama), or use '--export-queue' / '--dry-run'.",
+      );
+      return 1;
+    }
+    keyCount = oaiKeys.length;
+    resolvedModel = modelName ?? DEFAULT_OPENAI_COMPAT_MODEL;
+    provider = new OpenAICompatAuditProvider({
+      ...(oaiKeys.length > 0 ? { apiKeys: oaiKeys } : {}),
+      baseUrl: resolvedBaseUrl,
+      model: resolvedModel,
+      ...(tpmLimit !== undefined ? { tpmLimit } : {}),
+      ...(rpmLimit !== undefined ? { rpmLimit } : {}),
+      onEvent: onProviderEvent,
+    });
+  } else {
+    const apiKeys = parseApiKeys(
+      process.env["GEMINI_API_KEYS"],
+      process.env["GEMINI_API_KEY"],
+    );
+    if (apiKeys.length === 0) {
+      console.error(
+        "error: GEMINI_API_KEYS / GEMINI_API_KEY is not set.\n" +
+          "Set it to run Gemini auditing, pass '--provider openai-compat', or use '--export-queue' / '--dry-run' offline.",
+      );
+      return 1;
+    }
+    keyCount = apiKeys.length;
+    resolvedModel =
+      modelName ??
+      (providerMode === "decisions" ? DEFAULT_DECISIONS_MODEL : DEFAULT_GEMINI_MODEL);
+    provider =
+      providerMode === "decisions"
+        ? new GeminiDecisionsProvider({
+            apiKeys,
+            model: resolvedModel,
+            ...(tpmLimit !== undefined ? { tpmLimit } : {}),
+            ...(rpmLimit !== undefined ? { rpmLimit } : {}),
+            onEvent: onProviderEvent,
+          })
+        : new GeminiAuditProvider({
+            apiKeys,
+            model: resolvedModel,
+            ...(tpmLimit !== undefined ? { tpmLimit } : {}),
+            ...(rpmLimit !== undefined ? { rpmLimit } : {}),
+            onEvent: onProviderEvent,
+          });
+  }
+
+  let preDismissed = 0;
+  let preCached = 0;
+  for (const item of runPayload.items) {
+    if (lockfile.dismissed[item.id]) {
+      preDismissed += 1;
+    } else if (!refreshFlag) {
+      const cached = lockfile.entries[item.id];
+      if (
+        cached &&
+        cached.id === item.id &&
+        cached.promptVersion === runPayload.promptVersion &&
+        cached.model === resolvedModel
+      ) {
+        preCached += 1;
+      }
+    }
+  }
+  const prePending = runPayload.items.length - preDismissed - preCached;
+  const auditStartMs = Date.now();
+  let apiCompleted = 0;
+  let totalTokensReported = 0;
+
+  if (auditLogProgress) {
+    const modeLabel = importResultsPath ? "external-import" : providerMode;
+    process.stderr.write(
+      `[audit] starting ${basename(runPayload.file)} | total=${runPayload.items.length} (cached=${preCached}, dismissed=${preDismissed}, pending=${prePending}) | provider=${modeLabel} model=${resolvedModel} concurrency=${concurrency} keys=${keyCount}\n`,
+    );
+  }
 
   const abortController = new AbortController();
   setMaxListeners(0, abortController.signal);
@@ -1903,17 +2332,56 @@ async function main(): Promise<number> {
   const runner = new AuditRunner();
   let report: AuditRunReport;
   try {
-    report = await runner.run(filteredPayload, provider, lockfile, {
+    report = await runner.run(runPayload, provider, lockfile, {
       refresh: refreshFlag,
       concurrency,
       allItemIds,
+      relaxedFieldOrder: relaxedFieldOrderFlag,
       signal: abortController.signal,
       onLockfileUpdate: (updated) => {
         writeLockfileToDisk(lockPath, updated);
       },
+      onItemComplete: (outcome, completed, total) => {
+        if (outcome.status === "verified" && outcome.metrics?.totalTokens) {
+          totalTokensReported += outcome.metrics.totalTokens;
+        }
+        const isFresh =
+          outcome.status === "unreliable" ||
+          (outcome.status === "verified" && !outcome.fromCache);
+        if (isFresh) apiCompleted += 1;
+
+        if (!auditLogProgress) return;
+        const label =
+          outcome.status === "dismissed"
+            ? "DISMISSED"
+            : outcome.status === "unreliable"
+              ? "UNRELIABLE"
+              : outcome.fromCache
+                ? `${outcome.receipt.verdict} [cached]`
+                : outcome.receipt.verdict;
+        const tokPart =
+          outcome.status === "verified" && !outcome.fromCache && outcome.metrics?.totalTokens
+            ? `, ${outcome.metrics.totalTokens} tok`
+            : "";
+        let etaPart = "";
+        if (isFresh && prePending > apiCompleted && apiCompleted > 0) {
+          const avgMs = (Date.now() - auditStartMs) / apiCompleted;
+          etaPart = ` | ETA ~${formatDurationMs(avgMs * (prePending - apiCompleted))}`;
+        }
+        process.stderr.write(
+          `[audit] [${completed}/${total}] ${outcome.scene} (${outcome.kind}) -> ${label}${tokPart}${etaPart}\n`,
+        );
+      },
     });
   } finally {
     process.removeListener("SIGINT", onSigInt);
+  }
+
+  if (auditLogProgress) {
+    const tokSummary = totalTokensReported > 0 ? ` tokens=${totalTokensReported}` : "";
+    process.stderr.write(
+      `[audit] finished in ${formatDurationMs(Date.now() - auditStartMs)} | calls=${report.summary.providerCalls} cached=${report.summary.cacheHits} retries=${retryCount}${tokSummary}\n`,
+    );
   }
 
   if (pruneFlag && !report.aborted) {

@@ -24,6 +24,7 @@ import type { Diagnostic, DiagnosticCode } from "../diagnostics.js";
 import type { Span } from "../span.js";
 import type {
   KanonStateCheckpoint,
+  RelationHistoryEntry,
   SerializedSeriesObligation,
 } from "../stateCheckpoint.js";
 import type { EpistemicState, RuntimeValue } from "../types.js";
@@ -58,6 +59,8 @@ export interface ExecuteOptions {
   finale?: boolean;
   /** When true, hygiene warnings such as EphemeralLocationOccupiedWarning fail as hard errors. */
   strict?: boolean;
+  /** When true, run extra deterministic lint checks (unused/write-only entities). */
+  lint?: boolean;
   /** Optional serialized state checkpoint to resume execution from. */
   initialState?: KanonStateCheckpoint;
   /** Audit payload scoping strategy: "auto" (default), "scoped", or "full". */
@@ -129,6 +132,9 @@ export interface PendingDialogueDraft {
   itemOwnership: Record<string, string | null>;
   itemStates: Record<string, Record<string, RuntimeValue>>;
   itemsAtLine: Snapshot["items"];
+  relationsAtLine?: Snapshot["relations"];
+  factionsAtLine?: Snapshot["factions"];
+  resourcesAtLine?: Snapshot["resources"];
   sceneDialogueHistory: { speaker: string; text: string }[];
   sceneEvents?: SceneTimelineEventSummary[];
   text: string;
@@ -160,6 +166,16 @@ export interface AppliedOverrideRecord {
   effectiveOffset: number;
 }
 
+export interface OpenSetupState {
+  id: string;
+  description: string;
+  originScene: string;
+  originSceneIndex: number;
+  priorScenesOpen: number;
+  involving: string[];
+  span: Span;
+}
+
 export interface SavedCheckpoint {
   label: string;
   snapshot: Snapshot;
@@ -170,6 +186,9 @@ export interface SavedCheckpoint {
   appliedOverridesLength: number;
   mainSnapshotsLength: number;
   mainSceneEntriesLength: number;
+  openSetups?: Map<string, OpenSetupState>;
+  paidOffSetups?: Set<string>;
+  relationHistory?: Map<string, RelationHistoryEntry[]>;
 }
 
 export interface MainSceneEntry {
@@ -264,6 +283,16 @@ export interface StmtExecContext {
   ) => { moved: string[]; followers: string[]; blocked: boolean };
   checkUnmaskLaws: (charId: string, stmtSpan: Span, beforeStep: Snapshot) => void;
   checkStepLaws: (stmtSpan: Span, beforeStep: Snapshot) => void;
+  openSetups: Map<string, OpenSetupState>;
+  paidOffSetups: Set<string>;
+  relationHistory: Map<string, RelationHistoryEntry[]>;
+  recordRelationChange: (
+    relId: string,
+    pairKey: string,
+    before: RuntimeValue,
+    after: RuntimeValue,
+    sceneName: string,
+  ) => void;
 }
 
 export interface TemporalLawsContext {

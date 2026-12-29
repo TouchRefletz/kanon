@@ -236,6 +236,10 @@ function formatStructuralNote(stmt: SceneStmt): string | null {
       return `consume ${stmt.resource.name} from ${stmt.owner.name}`;
     case "GrantResourceStmt":
       return `grant ${stmt.resource.name} to ${stmt.owner.name}`;
+    case "SetupStmt":
+      return `setup ${stmt.id.name}: "${stmt.description.value}"`;
+    case "PayoffStmt":
+      return `payoff ${stmt.id.name}`;
     case "ActionStmt":
     case "DialogueStmt":
       return null;

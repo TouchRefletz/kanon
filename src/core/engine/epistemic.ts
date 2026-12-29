@@ -180,6 +180,23 @@ export function executeLearnStmt(ctx: StmtExecContext, stmt: LearnStmt): void {
               } else {
                 sourceLogSuffix = ` from ${srcDisplay}${stmt.via ? ` via ${JSON.stringify(stmt.via.value)}` : ""}`;
               }
+
+              if (
+                isTargetScene &&
+                (newState === "Knows" || newState === "KnowsFalse") &&
+                srcState.beliefs
+              ) {
+                const srcBelieved = getOwn(getOwn(srcState.beliefs, charId), factId);
+                if (srcBelieved === newState) {
+                  diagnostics.push({
+                    code: "RedundantLearnWarning",
+                    severity: "warning",
+                    message: `Source '${srcDisplay}' already believes '${charId}' holds '${newState}' on '${factId}', yet tells them as new in scene "${scene.name}".`,
+                    span: stmt.span,
+                    hint: "Confirm whether this repetition is intentional (e.g. recap/reminder) or remove the redundant 'learn'.",
+                  });
+                }
+              }
             } else if (
               (newState === "Knows" || newState === "KnowsFalse") &&
               prevState !== newState
@@ -697,6 +714,7 @@ export function executeDeceiveStmt(ctx: StmtExecContext, stmt: DeceiveStmt): voi
     diagnostics,
     scene,
     sceneIdx,
+    isTargetScene,
     currSnap,
     permanentlyOverridden,
     sceneOverrides,
@@ -825,6 +843,21 @@ export function executeDeceiveStmt(ctx: StmtExecContext, stmt: DeceiveStmt): voi
         }
       }
     }
+  }
+
+  const prevTargetState: EpistemicState = getOwn(tgtCh.knowledge, factId) ?? "Unaware";
+  if (
+    isTargetScene &&
+    (prevTargetState === "Knows" || prevTargetState === "KnowsFalse") &&
+    prevTargetState !== newState
+  ) {
+    diagnostics.push({
+      code: "DeceiveKnownFactWarning",
+      severity: "warning",
+      message: `Character '${decPersonaId ?? decCharId}' attempts to deceive '${stmt.target.name}' about '${factId}' as '${newState}', but '${stmt.target.name}' already holds '${prevTargetState}' in scene "${scene.name}".`,
+      span: stmt.span,
+      hint: "If the target already knows the truth, they may see through the deception (or update their knowledge via 'forget' / 'observe' first).",
+    });
   }
 
   const beforeStep = needsStepSnapshot() ? cloneSnapshot(currSnap, scene.name) : currSnap;

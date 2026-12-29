@@ -80,7 +80,17 @@ export type DiagnosticCode =
   | "UbiquityError"
   | "ImpossibleTravelError"
   | "ConcurrentMutationConflictError"
-  | "InsufficientResourceError";
+  | "InsufficientResourceError"
+  | "UndefinedSetupError"
+  | "UnresolvedSetupError"
+  | "UnresolvedSetupWarning"
+  | "DuplicateSetupWarning"
+  | "DuplicatePayoffWarning"
+  | "RedundantLearnWarning"
+  | "DeceiveKnownFactWarning"
+  | "UnusedEntityLintWarning"
+  | "ImplicitClauseWarning"
+  | "ImplicitClauseError";
 
 export interface RelatedInfo {
   message: string;

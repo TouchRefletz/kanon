@@ -42,6 +42,7 @@ import type {
   ObserveStmt,
   OverrideStmt,
   LawScope,
+  PayoffStmt,
   PersonaDecl,
   PredDecl,
   PredParamNode,
@@ -59,6 +60,7 @@ import type {
   SceneTimeline,
   SetRelationStmt,
   SetStmt,
+  SetupStmt,
   SourceAnchorNode,
   TraitDecl,
   TransferResourceStmt,
@@ -306,7 +308,9 @@ export function parse(
         tok.lexeme === "consume" ||
         tok.lexeme === "grant" ||
         tok.lexeme === "infer" ||
-        tok.lexeme === "deceive"));
+        tok.lexeme === "deceive" ||
+        tok.lexeme === "setup" ||
+        tok.lexeme === "payoff"));
 
   const isSceneStmtKeyword = (kind: TokenKind): boolean =>
     kind === "KwRequires" ||
@@ -2328,6 +2332,7 @@ export function parse(
       isAxiom,
       scope,
       scopeSpan,
+      explicitScope: scopeSpan !== null,
       rule,
       ruleSource,
       description,
@@ -2932,7 +2937,7 @@ export function parse(
           kind: "ObserveStmt",
           observer,
           fact,
-          ...(state ? { state } : {}),
+          ...(state ? { state, explicitState: true } : { explicitState: false }),
           ...(target ? { target } : {}),
           ...(via ? { via } : {}),
           span: mergeSpans(tok.span, endSpan),
@@ -3191,10 +3196,51 @@ export function parse(
           };
           return stmt;
         }
+        if (tok.lexeme === "setup") {
+          advance();
+          const setupId = expectIdent("setup identifier in 'setup'");
+          if (!setupId) return null;
+          const descTok = expect("String", "Expected description string literal in 'setup'.", 'Syntax: `setup <Id> "<description>" [involving [<Entity>, ...]]`.');
+          if (!descTok) return null;
+          let involving: IdentNode[] | undefined;
+          let endSpan = descTok.span;
+          if (peek().kind === "Ident" && peek().lexeme === "involving") {
+            advance();
+            if (!expect("LBracket", "Expected '[' after 'involving' in 'setup'.")) return null;
+            involving = [];
+            while (!isAtEnd() && !check("RBracket")) {
+              const ent = expectIdent("entity identifier in 'setup ... involving [...]'");
+              if (ent) involving.push(ent);
+              if (!match("Comma")) break;
+            }
+            const rBracket = expect("RBracket", "Expected ']' to close 'involving' list in 'setup'.");
+            if (!rBracket) return null;
+            endSpan = rBracket.span;
+          }
+          const stmt: SetupStmt = {
+            kind: "SetupStmt",
+            id: setupId,
+            description: { value: descTok.lexeme, span: descTok.span },
+            ...(involving ? { involving } : {}),
+            span: mergeSpans(tok.span, endSpan),
+          };
+          return stmt;
+        }
+        if (tok.lexeme === "payoff") {
+          advance();
+          const setupId = expectIdent("setup identifier in 'payoff'");
+          if (!setupId) return null;
+          const stmt: PayoffStmt = {
+            kind: "PayoffStmt",
+            id: setupId,
+            span: mergeSpans(tok.span, setupId.span),
+          };
+          return stmt;
+        }
         error(
           tok,
           `Unexpected token '${tok.lexeme || "EOF"}' in scene body.`,
-          "Valid statements: 'requires', 'set', 'move', 'transfer', 'consume', 'grant', 'join', 'leave', 'destroy', 'learn', 'infer', 'deceive', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
+          "Valid statements: 'requires', 'set', 'move', 'transfer', 'consume', 'grant', 'join', 'leave', 'destroy', 'learn', 'infer', 'deceive', 'setup', 'payoff', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
         );
         advance();
         return null;
@@ -3278,10 +3324,51 @@ export function parse(
           };
           return stmt;
         }
+        if (tok.lexeme === "setup") {
+          advance();
+          const setupId = expectIdent("setup identifier in 'setup'");
+          if (!setupId) return null;
+          const descTok = expect("String", "Expected description string literal in 'setup'.", 'Syntax: `setup <Id> "<description>" [involving [<Entity>, ...]]`.');
+          if (!descTok) return null;
+          let involving: IdentNode[] | undefined;
+          let endSpan = descTok.span;
+          if (peek().kind === "Ident" && peek().lexeme === "involving") {
+            advance();
+            if (!expect("LBracket", "Expected '[' after 'involving' in 'setup'.")) return null;
+            involving = [];
+            while (!isAtEnd() && !check("RBracket")) {
+              const ent = expectIdent("entity identifier in 'setup ... involving [...]'");
+              if (ent) involving.push(ent);
+              if (!match("Comma")) break;
+            }
+            const rBracket = expect("RBracket", "Expected ']' to close 'involving' list in 'setup'.");
+            if (!rBracket) return null;
+            endSpan = rBracket.span;
+          }
+          const stmt: SetupStmt = {
+            kind: "SetupStmt",
+            id: setupId,
+            description: { value: descTok.lexeme, span: descTok.span },
+            ...(involving ? { involving } : {}),
+            span: mergeSpans(tok.span, endSpan),
+          };
+          return stmt;
+        }
+        if (tok.lexeme === "payoff") {
+          advance();
+          const setupId = expectIdent("setup identifier in 'payoff'");
+          if (!setupId) return null;
+          const stmt: PayoffStmt = {
+            kind: "PayoffStmt",
+            id: setupId,
+            span: mergeSpans(tok.span, setupId.span),
+          };
+          return stmt;
+        }
         error(
           tok,
           `Unexpected token '${tok.lexeme || "EOF"}' in scene body.`,
-          "Valid statements: 'requires', 'set', 'move', 'transfer', 'consume', 'grant', 'join', 'leave', 'destroy', 'learn', 'infer', 'deceive', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
+          "Valid statements: 'requires', 'set', 'move', 'transfer', 'consume', 'grant', 'join', 'leave', 'destroy', 'learn', 'infer', 'deceive', 'setup', 'payoff', 'observe', 'attach', 'detach', 'forget', 'checkpoint', 'rewind', 'broadcast', 'allow', 'assume', 'unmask', 'override', 'action', 'dialogue'.",
         );
         advance();
         return null;

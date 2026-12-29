@@ -22,9 +22,19 @@ export interface CompileOptions {
   resolver?: ModuleResolver;
   finale?: boolean;
   strict?: boolean;
+  explicit?: boolean;
+  lint?: boolean;
   initialState?: KanonStateCheckpoint;
   auditScope?: "auto" | "scoped" | "full";
   maxAuditFacts?: number;
+}
+
+export interface CompileTimings {
+  lexMs: number;
+  parseMs: number;
+  checkMs: number;
+  executeMs: number;
+  totalMs: number;
 }
 
 export interface CompileSummary {
@@ -39,6 +49,7 @@ export interface CompileResult {
   file: string;
   diagnostics: Diagnostic[];
   summary: CompileSummary;
+  timings?: CompileTimings;
   checked: CheckedProgram | null;
   snapshots: Snapshot[];
   auditPayload: AuditPayload | null;
@@ -94,10 +105,15 @@ export function compileKanon(
     };
   };
 
+  const totalStart = Date.now();
+  const lexStart = Date.now();
   const lexed = tokenize(source, file);
+  const lexMs = Date.now() - lexStart;
   diagnostics.push(...lexed.diagnostics);
 
+  const parseStart = Date.now();
   const parsed = parse(lexed.tokens, source, file);
+  const parseMs = Date.now() - parseStart;
   diagnostics.push(...parsed.diagnostics);
 
   if (diagnostics.some((d) => d.severity === "error")) {
@@ -110,7 +126,12 @@ export function compileKanon(
 
   // Fast path: single-file compilation with zero module linking overhead
   if (!hasImportsOrContinues) {
-    const checkedRes = check(parsed.program);
+    const checkStart = Date.now();
+    const checkedRes = check(parsed.program, {
+      ...(options?.explicit !== undefined ? { explicit: options.explicit } : {}),
+      ...(options?.strict !== undefined ? { strict: options.strict } : {}),
+    });
+    const checkMs = Date.now() - checkStart;
     diagnostics.push(...checkedRes.diagnostics);
 
     if (diagnostics.some((d) => d.severity === "error")) {
@@ -120,12 +141,15 @@ export function compileKanon(
     const execOptions: ExecuteOptions = {
       ...(options?.finale !== undefined ? { finale: options.finale } : {}),
       ...(options?.strict !== undefined ? { strict: options.strict } : {}),
+      ...(options?.lint !== undefined ? { lint: options.lint } : {}),
       ...(options?.initialState !== undefined ? { initialState: options.initialState } : {}),
       ...(options?.auditScope !== undefined ? { auditScope: options.auditScope } : {}),
       ...(options?.maxAuditFacts !== undefined ? { maxAuditFacts: options.maxAuditFacts } : {}),
       sourceHash: sha256Hex(normalizeNewlines(source)),
     };
+    const execStart = Date.now();
     const execRes = execute(checkedRes.checked, execOptions);
+    const executeMs = Date.now() - execStart;
     diagnostics.push(...execRes.diagnostics);
 
     const errors = diagnostics.filter((d) => d.severity === "error").length;
@@ -139,6 +163,13 @@ export function compileKanon(
         errors,
         warnings,
         scenesExecuted: checkedRes.checked.scenes.length,
+      },
+      timings: {
+        lexMs,
+        parseMs,
+        checkMs,
+        executeMs,
+        totalMs: Date.now() - totalStart,
       },
       checked: checkedRes.checked,
       snapshots: execRes.snapshots,
@@ -482,7 +513,12 @@ export function compileKanon(
     declarations: [...mergedDecls, ...mergedScenes],
   };
 
-  const checkedRes = check(mergedProgram);
+  const checkStartMulti = Date.now();
+  const checkedRes = check(mergedProgram, {
+    ...(options?.explicit !== undefined ? { explicit: options.explicit } : {}),
+    ...(options?.strict !== undefined ? { strict: options.strict } : {}),
+  });
+  const checkMsMulti = Date.now() - checkStartMulti;
   diagnostics.push(...checkedRes.diagnostics);
 
   if (diagnostics.some((d) => d.severity === "error")) {
@@ -518,16 +554,19 @@ export function compileKanon(
     hashParts.push(`checkpointHash\0${options.initialState.sourceHash}`);
   }
 
+  const execStartMulti = Date.now();
   const execRes = execute(checkedRes.checked, {
     targetStartSceneIndex,
     lawActiveFromScene,
     ...(options?.finale !== undefined ? { finale: options.finale } : {}),
     ...(options?.strict !== undefined ? { strict: options.strict } : {}),
+    ...(options?.lint !== undefined ? { lint: options.lint } : {}),
     ...(loadedCheckpoint !== undefined ? { initialState: loadedCheckpoint } : {}),
     ...(options?.auditScope !== undefined ? { auditScope: options.auditScope } : {}),
     ...(options?.maxAuditFacts !== undefined ? { maxAuditFacts: options.maxAuditFacts } : {}),
     sourceHash: sha256Hex(hashParts.join("\0")),
   });
+  const executeMsMulti = Date.now() - execStartMulti;
   diagnostics.push(...execRes.diagnostics);
 
   const errors = diagnostics.filter((d) => d.severity === "error").length;
@@ -543,6 +582,13 @@ export function compileKanon(
       warnings,
       scenesExecuted,
       ...(targetStartSceneIndex > 0 ? { inheritedScenes: targetStartSceneIndex } : {}),
+    },
+    timings: {
+      lexMs,
+      parseMs,
+      checkMs: checkMsMulti,
+      executeMs: executeMsMulti,
+      totalMs: Date.now() - totalStart,
     },
     checked: checkedRes.checked,
     snapshots: execRes.snapshots,

@@ -303,7 +303,13 @@ kanon --version
 | `--no-color` | Disable ANSI color codes |
 | `--finale` | Enforce closure of open `scope = series` temporal obligations |
 | `--from-state <path>` | Resume execution from a `kanon.state.v1` JSON checkpoint |
-| `--provider <mode>` | `decisions` (default, `gemini-decision-2`, **0 output tokens**) or `generate` (`gemini-2.5-flash`) |
+| `--provider <mode>` | `decisions` (default, `gemini-decision-2`, **0 output tokens**), `generate` (`gemini-2.5-flash`), or `openai-compat` (OpenAI, OpenRouter, Ollama, LM Studio, vLLM) |
+| `--base-url <url>` | Custom base URL for `openai-compat` (or `KANON_LLM_BASE_URL` / `OPENAI_BASE_URL`; keyless allowed on `localhost`) |
+| `--export-queue <path>` | Export pending audit items as JSONL for any external LLM/agent (`-` for stdout; no API key needed) |
+| `--import-results <path>` | Import JSONL receipts from an external LLM/agent through `auditCage` into the lockfile |
+| `--relaxed-field-order` | Accept JSON receipts whose keys are out of `SKEPTICAL_SCHEMA_FIELD_ORDER` |
+| `--explicit` / `--lint` | Warn on omitted explicit clauses (`law` scope, `observe` state/via, `action` actor, world `set ... by`) / unused entities |
+| `--verbose, -v` / `--quiet, -q` | Emit live progress, ETA, token counts & retry/rate-limit logs to `stderr` (or silence them) |
 | `--model <name>` | Override the default model for the selected provider |
 | `--lock <path>` | Explicit path to the lockfile |
 | `--lock-mode <mode>` | `auto` (default) \| `per-file` \| `legacy` |
